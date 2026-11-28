@@ -75,7 +75,7 @@ public final class MainActivity extends Activity {
     private BoardView board;
     private BoardStore store;
     private BooxPen booxPen;
-    private ImageButton undo, redo, editAction, openAction, minimap, connectionAction, insertAction;
+    private ImageButton undo, redo, editAction, openAction, minimap, connectionAction, insertAction, multiMode, selectionActions;
     private ImageView nativeIndicator;
     private TextView zoom, width, status;
     private BoardView.Tool tool = BoardView.Tool.PEN;
@@ -228,6 +228,8 @@ public final class MainActivity extends Activity {
         redo = icon(R.drawable.ic_redo, R.string.redo, board::redo);
         bar.addView(undo);
         bar.addView(redo);
+        selectionActions = icon(R.drawable.ic_selection_actions, R.string.selection_actions, this::showSelectionActions);
+        bar.addView(selectionActions);
         bar.addView(icon(R.drawable.ic_import, R.string.import_markdown, this::pickMarkdown));
         bar.addView(icon(R.drawable.ic_language, R.string.language, this::chooseLanguage));
         return bar;
@@ -239,6 +241,8 @@ public final class MainActivity extends Activity {
         LinearLayout bar = row(8);
         bar.setPadding(dp(8), dp(5), dp(8), dp(5));
         addTool(bar, BoardView.Tool.SELECT, R.drawable.ic_select, R.string.select);
+        multiMode = icon(R.drawable.ic_multiselect, R.string.multi_select, this::chooseSelectionMode);
+        bar.addView(multiMode);
         addTool(bar, BoardView.Tool.HAND, R.drawable.ic_hand, R.string.hand);
         bar.addView(toolDivider());
         addTool(bar, BoardView.Tool.PEN, R.drawable.ic_pen, R.string.pen);
@@ -430,6 +434,12 @@ public final class MainActivity extends Activity {
         width.setContentDescription(getString(R.string.width_value, penWidth));
         width.setTooltipText(getString(R.string.width_value, penWidth));
         BoardItem selected = board.selectedItem();
+        selectionActions.setVisibility(board.hasSelection() ? View.VISIBLE : View.GONE);
+        BoardView.SelectionMode mode = board.selectionMode();
+        updateSelectionModeIcon(mode);
+        ImageButton single = tools.get(BoardView.Tool.SELECT);
+        boolean singleActive = tool == BoardView.Tool.SELECT && mode == BoardView.SelectionMode.SINGLE;
+        if (single.isSelected() != singleActive) setIconSelected(single, singleActive);
         boolean connectionSelected = selected != null && selected.connector != null;
         width.setVisibility(connectionSelected ? View.GONE : View.VISIBLE);
         connectionAction.setVisibility(connectionSelected ? View.VISIBLE : View.GONE);
@@ -448,6 +458,69 @@ public final class MainActivity extends Activity {
             nativeIndicator.setContentDescription(description);
             nativeIndicator.setTooltipText(description);
         }
+    }
+
+    private void updateSelectionModeIcon(BoardView.SelectionMode mode) {
+        int icon;
+        int description;
+        switch (mode) {
+            case RECTANGLE: icon = R.drawable.ic_select_rect; description = R.string.rectangle_select; break;
+            case LASSO: icon = R.drawable.ic_lasso; description = R.string.lasso_select; break;
+            case TOGGLE: icon = R.drawable.ic_multiselect; description = R.string.toggle_select; break;
+            default: icon = R.drawable.ic_multiselect; description = R.string.multi_select; break;
+        }
+        String title = getString(description);
+        if (!title.contentEquals(multiMode.getContentDescription())) {
+            multiMode.setImageResource(icon);
+            setActionTitle(multiMode, description);
+        }
+        boolean active = mode != BoardView.SelectionMode.SINGLE;
+        if (multiMode.isSelected() != active) setIconSelected(multiMode, active);
+    }
+
+    private void chooseSelectionMode() {
+        LinearLayout panel = row(4);
+        PopupWindow popup = newBoardPopup(panel);
+        addSelectionMode(panel, popup, BoardView.SelectionMode.TOGGLE,
+                R.drawable.ic_multiselect, R.string.toggle_select);
+        addSelectionMode(panel, popup, BoardView.SelectionMode.RECTANGLE,
+                R.drawable.ic_select_rect, R.string.rectangle_select);
+        addSelectionMode(panel, popup, BoardView.SelectionMode.LASSO,
+                R.drawable.ic_lasso, R.string.lasso_select);
+        popup.showAsDropDown(multiMode);
+    }
+
+    private void addSelectionMode(LinearLayout panel, PopupWindow popup, BoardView.SelectionMode mode,
+                                  int drawable, int label) {
+        ImageButton button = icon(drawable, label, () -> {
+            popup.dismiss();
+            chooseTool(BoardView.Tool.SELECT);
+            board.setSelectionMode(mode);
+        });
+        setIconSelected(button, mode == board.selectionMode());
+        panel.addView(button);
+    }
+
+    private void showSelectionActions() {
+        LinearLayout panel = row(4);
+        PopupWindow popup = newBoardPopup(panel);
+        if (board.canGroupSelection()) {
+            panel.addView(icon(R.drawable.ic_group, R.string.group_selection, () -> {
+                popup.dismiss();
+                board.groupSelection();
+            }));
+        }
+        if (board.canUngroupSelection()) {
+            panel.addView(icon(R.drawable.ic_ungroup, R.string.ungroup_selection, () -> {
+                popup.dismiss();
+                board.ungroupSelection();
+            }));
+        }
+        panel.addView(icon(R.drawable.ic_delete, R.string.delete_selection, () -> {
+            popup.dismiss();
+            board.deleteSelection();
+        }));
+        popup.showAsDropDown(selectionActions, 0, 0, Gravity.END);
     }
 
     private static void enable(ImageButton button, boolean enabled) {

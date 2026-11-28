@@ -62,4 +62,12 @@
     <string name="change_shape">Form ändern</string>
     <string name="shape_copied">Form kopiert</string>
     <string name="copy_first">Kopiere zuerst eine Form.</string>
+    <string name="multi_select">Auswahlwerkzeuge</string>
+    <string name="toggle_select">Elemente antippen zum Hinzufügen oder Abwählen</string>
+    <string name="rectangle_select">Mit Rechteck auswählen</string>
+    <string name="lasso_select">Mit Lasso auswählen</string>
+    <string name="selection_actions">Aktionen für die Auswahl</string>
+    <string name="group_selection">Auswahl gruppieren</string>
+    <string name="ungroup_selection">Gruppierung aufheben</string>
+    <string name="delete_selection">Auswahl löschen</string>
 </resources>

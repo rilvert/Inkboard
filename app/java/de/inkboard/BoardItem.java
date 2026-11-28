@@ -30,7 +30,7 @@ final class BoardItem {
     static final int NOTE_PADDING = 14;
     final Kind kind;
     final float x, y, endX, endY, width;
-    final String text, id, from, to, title;
+    final String text, id, from, to, title, group;
     final Connector connector;
     final ConnectorPath connectorPath;
     private Path renderedConnector;
@@ -80,24 +80,24 @@ final class BoardItem {
 
     BoardItem withIdentity() {
         return new BoardItem(kind, x, y, endX, endY, width, points, text,
-                UUID.randomUUID().toString(), from, to, title, connector);
+                UUID.randomUUID().toString(), from, to, title, connector, group);
     }
 
     BoardItem withShape(Kind replacement) {
-        return new BoardItem(replacement, x, y, endX, endY, width, null, text, id, "", "", "");
+        return new BoardItem(replacement, x, y, endX, endY, width, null, text, id, "", "", "", null, group);
     }
 
     BoardItem copyAt(PointF center) {
         PointF originalCenter = center();
-        return moved(center.x - originalCenter.x, center.y - originalCenter.y).withIdentity();
+        return moved(center.x - originalCenter.x, center.y - originalCenter.y).withIdentity().withGroup("");
     }
 
     BoardItem withText(String value) {
-        return new BoardItem(kind, x, y, endX, endY, width, points, value, id, from, to, title, connector);
+        return new BoardItem(kind, x, y, endX, endY, width, points, value, id, from, to, title, connector, group);
     }
 
     BoardItem withConnector(Connector style, float thickness) {
-        return new BoardItem(Kind.ARROW, x, y, endX, endY, thickness, null, "", id, from, to, "", style);
+        return new BoardItem(Kind.ARROW, x, y, endX, endY, thickness, null, "", id, from, to, "", style, group);
     }
 
     BoardItem withEndpoint(boolean start, PointF point, BoardItem target, Connector.Port port) {
@@ -109,7 +109,7 @@ final class BoardItem {
         Connector style = start ? connector.withPorts(port, connector.toPort)
                 : connector.withPorts(connector.fromPort, port);
         return new BoardItem(Kind.ARROW, sx, sy, tx - sx, ty - sy, width, null, "", id,
-                start ? targetId : from, start ? to : targetId, "", style);
+                start ? targetId : from, start ? to : targetId, "", style, group);
     }
 
     BoardItem resolveArrow(BoardItem first, BoardItem last) {
@@ -121,7 +121,7 @@ final class BoardItem {
         PointF start = first == null ? startCenter : first.anchor(startPort, endCenter);
         PointF end = last == null ? endCenter : last.anchor(endPort, startCenter);
         return new BoardItem(kind, start.x, start.y, end.x - start.x, end.y - start.y,
-                width, null, "", id, from, to, title, connector.withPorts(startPort, endPort));
+                width, null, "", id, from, to, title, connector.withPorts(startPort, endPort), group);
     }
 
     private Connector.Port routedPort(Connector.Port port, PointF center, PointF toward, boolean anchored) {
@@ -183,6 +183,12 @@ final class BoardItem {
 
     private BoardItem(Kind kind, float x, float y, float endX, float endY, float width,
                       float[] points, String text, String id, String from, String to, String title, Connector style) {
+        this(kind, x, y, endX, endY, width, points, text, id, from, to, title, style, "");
+    }
+
+    private BoardItem(Kind kind, float x, float y, float endX, float endY, float width,
+                      float[] points, String text, String id, String from, String to, String title,
+                      Connector style, String group) {
         this.kind = kind;
         this.x = x;
         this.y = y;
@@ -195,6 +201,7 @@ final class BoardItem {
         this.from = from;
         this.to = to;
         this.title = title;
+        this.group = group;
         connector = kind == Kind.ARROW || kind == Kind.LINE
                 ? style == null ? Connector.legacy(kind == Kind.ARROW, text) : style : null;
         connectorPath = connector == null ? null : ConnectorPath.create(x, y, x + endX, y + endY, connector);
@@ -248,7 +255,7 @@ final class BoardItem {
                 .build();
     }
 
-    private BoardItem(BoardItem original, float dx, float dy) {
+    private BoardItem(BoardItem original, float dx, float dy, String group) {
         kind = original.kind;
         x = original.x + dx;
         y = original.y + dy;
@@ -260,18 +267,48 @@ final class BoardItem {
         from = original.from;
         to = original.to;
         title = original.title;
+        this.group = group;
         points = original.points;
         localBounds = original.localBounds;
         path = original.path;
         noteLayout = original.noteLayout;
-        connector = null;
-        connectorPath = null;
+        connector = original.connector == null ? null : original.connector.moved(dx, dy);
+        connectorPath = connector == null ? null : dx == 0 && dy == 0 ? original.connectorPath
+                : ConnectorPath.create(x, y, x + endX, y + endY, connector);
     }
 
     BoardItem moved(float dx, float dy) {
-        if (connector == null) return new BoardItem(this, dx, dy);
-        return new BoardItem(kind, x + dx, y + dy, endX, endY, width, null, "", id,
-                from, to, title, connector.moved(dx, dy));
+        return new BoardItem(this, dx, dy, group);
+    }
+
+    BoardItem withGroup(String group) {
+        return this.group.equals(group) ? this : new BoardItem(this, 0, 0, group);
+    }
+
+    boolean intersects(SelectionArea area, RectF bounds) {
+        if (!area.overlaps(bounds)) return false;
+        if (connectorPath != null) {
+            for (int i = 1; i < connectorPath.size(); i++) {
+                if (area.intersectsSegment(connectorPath.x(i - 1), connectorPath.y(i - 1),
+                        connectorPath.x(i), connectorPath.y(i))) return true;
+            }
+            for (Connector.Label label : connector.labels) {
+                PointF center = connectorPath.point(label.position);
+                float halfWidth = label.text.length() * 7f + 4;
+                if (area.intersectsRect(center.x - halfWidth, center.y - 11,
+                        center.x + halfWidth, center.y + 10)) return true;
+            }
+            return false;
+        }
+        if (kind == Kind.INK) {
+            if (area.contains(x, y)) return true;
+            for (int i = 2; i < points.length; i += 2) {
+                if (area.intersectsSegment(x + points[i - 2], y + points[i - 1],
+                        x + points[i], y + points[i + 1])) return true;
+            }
+            return false;
+        }
+        return area.intersectsRect(bounds.left, bounds.top, bounds.right, bounds.bottom);
     }
 
     private static void trace(Path path, float[] points) {
@@ -546,6 +583,7 @@ final class BoardItem {
         }
         if (!text.isEmpty()) result.put("text", text);
         if (!id.isEmpty()) result.put("id", id);
+        if (!group.isEmpty()) result.put("group", group);
         if (connector != null) result.put("from", from).put("to", to).put("connector", connector.toJson());
         if (kind == Kind.MARKDOWN) result.put("title", title);
         return result;
@@ -570,7 +608,7 @@ final class BoardItem {
                 (float) source.getDouble("endX"), (float) source.getDouble("endY"),
                 (float) source.getDouble("width"), points, source.optString("text"), id,
                 source.optString("from"), source.optString("to"), source.optString("title"),
-                connection == null ? null : Connector.fromJson(connection));
-        return id.isEmpty() && item.canConnect() ? item.withIdentity() : item;
+                connection == null ? null : Connector.fromJson(connection), source.optString("group"));
+        return id.isEmpty() ? item.withIdentity() : item;
     }
 }

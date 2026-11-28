@@ -23,6 +23,8 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
+import java.util.UUID;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -32,7 +34,9 @@ import java.util.List;
 
 final class BoardView extends View {
     enum Tool { SELECT, HAND, PEN, RECTANGLE, ELLIPSE, LINE, ERASER, DIAMOND, ARROW }
-    private enum Gesture { NONE, PAN, PINCH, DRAW, SHAPE, ERASE, MOVE, MINIMAP, CONNECT, ENDPOINT, BEND, LABEL }
+    enum SelectionMode { SINGLE, TOGGLE, RECTANGLE, LASSO }
+    private enum Gesture { NONE, PAN, PINCH, DRAW, SHAPE, ERASE, MOVE, MINIMAP, CONNECT, ENDPOINT, BEND, LABEL,
+        TOGGLE, AREA, MOVE_SELECTION }
 
     private static final float MIN_ZOOM = 0.15f;
     private static final float MAX_ZOOM = 8f;
@@ -61,9 +65,18 @@ final class BoardView extends View {
     private final RectF itemBounds = new RectF();
     private final RectF visible = new RectF();
     private final Path preview = new Path();
+    private final Path selectionOutline = new Path();
+    private final RectF groupBounds = new RectF();
+    private final Set<String> selectedIds = new LinkedHashSet<>();
+    private final Map<String, BoardItem> selectionPreview = new HashMap<>();
+    private final ArrayList<PointF> selectionPoints = new ArrayList<>();
     private final ArrayList<PointF> points = new ArrayList<>();
 
     private Tool tool = Tool.PEN;
+    private SelectionMode selectionMode = SelectionMode.SINGLE;
+    private boolean selectionDragged;
+    private int toggleIndex = -1;
+    private float selectionX, selectionY;
     private Gesture gesture = Gesture.NONE;
     private float centerX, centerY, zoom;
     private float startX, startY, lastX, lastY, lastSpan;
@@ -104,8 +117,9 @@ final class BoardView extends View {
         touchSlop = gestures.getScaledTouchSlop();
         doubleTapSlop = gestures.getScaledDoubleTapSlop();
         density = getResources().getDisplayMetrics().density;
-        overview = new BoardOverview(density, this::resolved);
-        items = new ArrayList<>(state.items);
+        overview = new BoardOverview(density, item -> resolved(displayItem(item)));
+        items = new ArrayList<>(state.items.size());
+        for (BoardItem item : state.items) items.add(identified(item));
         rebuildNodes();
         centerX = state.centerX;
         centerY = state.centerY;
@@ -120,9 +134,9 @@ final class BoardView extends View {
         lastShapeTap = null;
         clearPortPreview();
         tool = next;
-        if (tool != Tool.SELECT) {
-            selected = -1;
-        }
+        selectionMode = SelectionMode.SINGLE;
+        if (tool == Tool.SELECT) promoteSingleSelection();
+        else clearSelection();
         invalidate();
     }
 
@@ -179,7 +193,7 @@ final class BoardView extends View {
         to.push(new ArrayList<>(items));
         items.clear();
         items.addAll(from.pop());
-        selected = -1;
+        clearSelection();
         changed();
     }
 
@@ -224,6 +238,7 @@ final class BoardView extends View {
             x += 24;
             y += 24;
         }
+        clearSelection();
         addItem(BoardItem.note(x, y, text));
         selected = items.size() - 1;
         onInteraction.run();
@@ -242,6 +257,100 @@ final class BoardView extends View {
         return selected < 0 ? null : items.get(selected);
     }
 
+    SelectionMode selectionMode() { return selectionMode; }
+
+    void setSelectionMode(SelectionMode mode) {
+        cancelGesture();
+        if (mode != SelectionMode.SINGLE && selectedItem() != null) {
+            selectedIds.add(selectedItem().id);
+            selected = -1;
+        }
+        selectionMode = mode;
+        if (mode == SelectionMode.SINGLE) promoteSingleSelection();
+        invalidate();
+        onInteraction.run();
+    }
+
+    private void promoteSingleSelection() {
+        if (selectedIds.size() != 1) return;
+        for (int i = 0; i < items.size(); i++) {
+            BoardItem item = items.get(i);
+            if (isSelected(item) && item.group.isEmpty()) {
+                selectedIds.clear();
+                selected = i;
+                return;
+            }
+        }
+    }
+
+    boolean hasSelection() { return selected >= 0 || !selectedIds.isEmpty(); }
+
+    private boolean isSelected(BoardItem item) { return selectedIds.contains(item.id); }
+
+    private void clearSelection() {
+        selected = -1;
+        selectedIds.clear();
+    }
+
+    boolean canGroupSelection() {
+        if (selectedIds.size() < 2) return false;
+        String group = null;
+        for (BoardItem item : items) {
+            if (!isSelected(item)) continue;
+            if (item.group.isEmpty() || group != null && !group.equals(item.group)) return true;
+            group = item.group;
+        }
+        return false;
+    }
+
+    boolean canUngroupSelection() {
+        for (BoardItem item : items) {
+            if (isSelected(item) && !item.group.isEmpty()) return true;
+        }
+        return false;
+    }
+
+    void groupSelection() {
+        if (canGroupSelection()) setSelectionGroup(UUID.randomUUID().toString());
+    }
+
+    void ungroupSelection() {
+        if (canUngroupSelection()) setSelectionGroup("");
+    }
+
+    private void setSelectionGroup(String group) {
+        cancelGesture();
+        record(new ArrayList<>(items));
+        for (int i = 0; i < items.size(); i++) {
+            BoardItem item = items.get(i);
+            if (isSelected(item)) items.set(i, item.withGroup(group));
+        }
+        changed();
+    }
+
+    void deleteSelection() {
+        if (!hasSelection()) return;
+        cancelGesture();
+        Set<String> removed = new HashSet<>(selectedIds);
+        if (selected >= 0) removed.add(selectedItem().id);
+        record(new ArrayList<>(items));
+        items.removeIf(item -> removed.contains(item.id) || removed.contains(item.from) || removed.contains(item.to));
+        removeEmptyGroups();
+        clearSelection();
+        changed();
+    }
+
+    private void removeEmptyGroups() {
+        Map<String, Integer> sizes = new HashMap<>();
+        for (BoardItem item : items) {
+            if (!item.group.isEmpty()) sizes.merge(item.group, 1, Integer::sum);
+        }
+        for (int i = 0; i < items.size(); i++) {
+            BoardItem item = items.get(i);
+            if (!item.group.isEmpty() && sizes.get(item.group) == 1) items.set(i, item.withGroup(""));
+        }
+    }
+
     PointF documentDropPosition(float x, float y) {
         return new PointF(worldX(x), worldY(y));
     }
@@ -253,6 +362,7 @@ final class BoardView extends View {
             x += 28;
             y += 28;
         }
+        clearSelection();
         addItem(BoardItem.markdown(x, y, title, source));
         selected = items.size() - 1;
         onInteraction.run();
@@ -266,6 +376,7 @@ final class BoardView extends View {
 
     void pasteShape(PointF position) {
         if (clipboard == null) return;
+        clearSelection();
         selected = items.size();
         addItem(clipboard.copyAt(position));
     }
@@ -297,14 +408,21 @@ final class BoardView extends View {
     }
 
     private BoardItem node(String id) {
+        BoardItem groupMove = selectionPreview.get(id);
+        if (groupMove != null) return groupMove;
         return moving != null && moving.canConnect() && moving.id.equals(id) ? moving : nodes.get(id);
+    }
+
+    private BoardItem displayItem(BoardItem item) {
+        return selectionPreview.getOrDefault(item.id, item);
     }
 
     private BoardItem resolved(BoardItem item) {
         if (item.connector == null || item.from.isEmpty() && item.to.isEmpty()) return item;
         BoardItem first = node(item.from);
         BoardItem last = node(item.to);
-        if (item == shape || item == moving || moving != null && (first == moving || last == moving)) {
+        if (item == shape || item == moving || !selectionPreview.isEmpty()
+                || moving != null && (first == moving || last == moving)) {
             return item.resolveArrow(first, last);
         }
         BoardItem cached = connections.get(item);
@@ -357,17 +475,22 @@ final class BoardView extends View {
                 style.withPorts(Connector.Port.AUTO, style.toPort)
                         .withStyle(style.route, Connector.Head.NONE, style.toHead, style.dashed).withLabels(after));
         record(new ArrayList<>(items));
-        items.set(index, first);
-        items.add(index + 1, last);
+        items.set(index, identified(first));
+        items.add(index + 1, identified(last));
         items.add(step);
+        clearSelection();
         selected = items.size() - 1;
         changed();
     }
 
     private void addItem(BoardItem item) {
         record(new ArrayList<>(items));
-        items.add(item);
+        items.add(identified(item));
         changed();
+    }
+
+    private static BoardItem identified(BoardItem item) {
+        return item.id.isEmpty() ? item.withIdentity() : item;
     }
 
     private void changed() {
@@ -400,9 +523,11 @@ final class BoardView extends View {
         canvas.translate(-centerX, -centerY);
         drawGrid(canvas);
         int documentPreviews = 0;
+        groupBounds.setEmpty();
         for (int index = 0; index < items.size(); index++) {
-            BoardItem item = resolved(index == selected && moving != null ? moving : items.get(index));
+            BoardItem item = resolved(index == selected && moving != null ? moving : displayItem(items.get(index)));
             item.bounds(itemBounds);
+            if (isSelected(item)) groupBounds.union(itemBounds);
             if (RectF.intersects(itemBounds, visible)) {
                 Bitmap image = null;
                 if (item.kind == BoardItem.Kind.MARKDOWN && zoom >= 0.4f && documentPreviews < 12) {
@@ -410,7 +535,7 @@ final class BoardView extends View {
                     documentPreviews++;
                 }
                 item.draw(canvas, paint, image, connectionJumps(index, item));
-                if (index == selected && item.connector == null) {
+                if ((index == selected && item.connector == null) || isSelected(item)) {
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(1.5f / zoom);
                     paint.setColor(0xff606060);
@@ -419,6 +544,7 @@ final class BoardView extends View {
                 }
             }
         }
+        drawSelectionArea(canvas);
         if (shape != null) {
             resolved(shape).draw(canvas, paint);
         }
@@ -458,23 +584,46 @@ final class BoardView extends View {
 
     private List<ConnectorPath.Jump> connectionJumps(int index, BoardItem rendered) {
         if (!usesJumps(rendered)) return Collections.emptyList();
-        if (moving == null && jumps.containsKey(rendered)) return jumps.get(rendered);
+        if (moving == null && selectionPreview.isEmpty() && jumps.containsKey(rendered)) return jumps.get(rendered);
         List<ConnectorPath.Jump> crossings = new ArrayList<>();
         float radius = Math.max(6, rendered.width + 3);
         for (int other = 0; other < items.size(); other++) {
-            BoardItem item = resolved(other == selected && moving != null ? moving : items.get(other));
+            BoardItem item = resolved(other == selected && moving != null ? moving : displayItem(items.get(other)));
             if (index == other || item.connector == null || item.connector.route == Connector.Route.CURVED
                     || other > index && usesJumps(item)) continue;
             rendered.connectorPath.collectJumps(item.connectorPath, radius, crossings);
         }
         crossings.sort(Comparator.comparingInt((ConnectorPath.Jump jump) -> jump.segment)
                 .thenComparingDouble(jump -> jump.offset));
-        if (moving == null) jumps.put(rendered, crossings);
+        if (moving == null && selectionPreview.isEmpty()) jumps.put(rendered, crossings);
         return crossings;
     }
 
     private static boolean usesJumps(BoardItem item) {
         return item.connector != null && item.connector.jumps && item.connector.route != Connector.Route.CURVED;
+    }
+
+    private void drawSelectionArea(Canvas canvas) {
+        if (selectedIds.size() > 1 && !groupBounds.isEmpty()) {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(2 / zoom);
+            paint.setColor(Color.BLACK);
+            groupBounds.inset(-9 / zoom, -9 / zoom);
+            canvas.drawRect(groupBounds, paint);
+        }
+        if (gesture != Gesture.AREA || !selectionDragged) return;
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(2 / zoom);
+        paint.setColor(Color.BLACK);
+        if (selectionMode == SelectionMode.RECTANGLE) {
+            canvas.drawRect(Math.min(startX, selectionX), Math.min(startY, selectionY),
+                    Math.max(startX, selectionX), Math.max(startY, selectionY), paint);
+        } else {
+            selectionOutline.reset();
+            selectionOutline.moveTo(startX, startY);
+            for (PointF point : selectionPoints) selectionOutline.lineTo(point.x, point.y);
+            canvas.drawPath(selectionOutline, paint);
+        }
     }
 
     private void drawHandles(Canvas canvas, BoardItem item) {
@@ -661,7 +810,8 @@ final class BoardView extends View {
         } else if (tool == Tool.SELECT) {
             startSelection();
             BoardItem chosen = selectedItem();
-            if (gesture == Gesture.PAN || gesture == Gesture.MOVE && chosen != null && chosen.isNode()) {
+            if (selectionMode == SelectionMode.SINGLE
+                    && (gesture == Gesture.PAN || gesture == Gesture.MOVE && chosen != null && chosen.isNode())) {
                 pressPosition = new PointF(lastX, lastY);
                 pendingLongPress = true;
                 postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
@@ -714,6 +864,10 @@ final class BoardView extends View {
 
     private void startSelection() {
         PointF point = new PointF(startX, startY);
+        if (selectionMode != SelectionMode.SINGLE) {
+            startMultipleSelection();
+            return;
+        }
         BoardItem chosen = selectedItem();
         if (chosen != null) {
             if (chosen.connector != null) {
@@ -744,8 +898,54 @@ final class BoardView extends View {
                 }
             }
         }
-        selected = findItem(startX, startY, 12 / zoom);
-        gesture = selected >= 0 ? Gesture.MOVE : Gesture.PAN;
+        int index = findItem(startX, startY, 12 / zoom);
+        if (index >= 0 && isSelected(items.get(index))) {
+            gesture = Gesture.MOVE_SELECTION;
+            return;
+        }
+        selectSingleOrGroup(index);
+        gesture = !selectedIds.isEmpty() ? Gesture.MOVE_SELECTION
+                : selected >= 0 ? Gesture.MOVE : Gesture.PAN;
+    }
+
+    private void selectSingleOrGroup(int index) {
+        clearSelection();
+        if (index >= 0 && !items.get(index).group.isEmpty()) addToSelection(items.get(index));
+        else selected = index;
+    }
+
+    private void startMultipleSelection() {
+        toggleIndex = findItem(startX, startY, 12 / zoom);
+        if (selectionMode == SelectionMode.TOGGLE) {
+            gesture = toggleIndex >= 0 ? Gesture.TOGGLE : Gesture.PAN;
+        } else if (toggleIndex >= 0 && isSelected(items.get(toggleIndex))) {
+            gesture = Gesture.MOVE_SELECTION;
+        } else {
+            gesture = Gesture.AREA;
+            selectionX = startX;
+            selectionY = startY;
+            selectionPoints.add(new PointF(startX, startY));
+        }
+    }
+
+    private void addToSelection(BoardItem item) {
+        selectedIds.add(item.id);
+        if (item.group.isEmpty()) return;
+        for (BoardItem other : items) {
+            if (item.group.equals(other.group)) selectedIds.add(other.id);
+        }
+    }
+
+    private void toggleSelection(BoardItem item) {
+        if (!isSelected(item)) {
+            addToSelection(item);
+        } else if (item.group.isEmpty()) {
+            selectedIds.remove(item.id);
+        } else {
+            for (BoardItem other : items) {
+                if (item.group.equals(other.group)) selectedIds.remove(other.id);
+            }
+        }
     }
 
     private static boolean near(PointF a, PointF b, float radius) {
@@ -815,7 +1015,26 @@ final class BoardView extends View {
         }
         // A held finger or small stylus jitter must not start moving the board or the shape.
         if (pendingLongPress) return;
+        float wx = worldX(x), wy = worldY(y);
+        if (!selectionDragged && Math.hypot(x - lastX, y - lastY) > touchSlop) selectionDragged = true;
         switch (gesture) {
+            case TOGGLE:
+            case MOVE_SELECTION:
+                if (selectionDragged && (gesture == Gesture.MOVE_SELECTION
+                        || toggleIndex >= 0 && isSelected(items.get(toggleIndex)))) {
+                    gesture = Gesture.MOVE_SELECTION;
+                    previewSelectionMove(wx - startX, wy - startY);
+                }
+                break;
+            case AREA:
+                selectionX = wx;
+                selectionY = wy;
+                PointF last = selectionPoints.get(selectionPoints.size() - 1);
+                PointF current = new PointF(wx, wy);
+                if (selectionMode == SelectionMode.LASSO && !near(current, last, 2 / zoom)) {
+                    selectionPoints.add(current);
+                }
+                break;
             case MINIMAP:
                 jumpOnMinimap(x, y);
                 break;
@@ -870,6 +1089,37 @@ final class BoardView extends View {
                 break;
         }
         invalidate();
+    }
+
+    private void previewSelectionMove(float dx, float dy) {
+        selectionPreview.clear();
+        if (dx == 0 && dy == 0) return;
+        for (BoardItem item : items) {
+            if (isSelected(item) || item.connector != null
+                    && selectedIds.contains(item.from) && selectedIds.contains(item.to)) {
+                selectionPreview.put(item.id, item.moved(dx, dy));
+            }
+        }
+    }
+
+    private void finishAreaSelection() {
+        clearSelection();
+        if (!selectionDragged) {
+            if (toggleIndex >= 0) addToSelection(items.get(toggleIndex));
+            return;
+        }
+        SelectionArea area;
+        if (selectionMode == SelectionMode.LASSO) {
+            if (selectionPoints.size() < 3) return;
+            area = new SelectionArea(selectionPoints);
+        } else {
+            area = SelectionArea.rectangle(startX, startY, selectionX, selectionY);
+        }
+        for (BoardItem item : items) {
+            BoardItem geometry = resolved(item);
+            geometry.bounds(itemBounds);
+            if (geometry.intersects(area, itemBounds)) addToSelection(item);
+        }
     }
 
     private void jumpOnMinimap(float x, float y) {
@@ -1000,9 +1250,9 @@ final class BoardView extends View {
             nearest = nextShape(arrowStart, startPort).withIdentity();
             items.add(nearest);
         }
-        items.add(BoardItem.connection(arrowStart.center(), nearest.center(), penWidth,
-                arrowStart, nearest, quickStyle(startPort)));
-        selected = items.indexOf(nearest);
+        items.add(identified(BoardItem.connection(arrowStart.center(), nearest.center(), penWidth,
+                arrowStart, nearest, quickStyle(startPort))));
+        selectSingleOrGroup(items.indexOf(nearest));
         changed();
     }
 
@@ -1030,7 +1280,7 @@ final class BoardView extends View {
                 beforeErase = new ArrayList<>(items);
             }
             removeItem(items.get(hit));
-            selected = -1;
+            clearSelection();
         }
     }
 
@@ -1048,7 +1298,16 @@ final class BoardView extends View {
         BoardItem tapped = gesture == Gesture.MOVE && moving == null ? selectedItem() : null;
         boolean shapeTap = pendingLongPress && tapped != null && tapped.isNode();
         PointF tapPosition = pressPosition;
-        if (gesture == Gesture.DRAW) {
+        if (gesture == Gesture.TOGGLE && !selectionDragged && toggleIndex >= 0) {
+            toggleSelection(items.get(toggleIndex));
+        } else if (gesture == Gesture.AREA) {
+            finishAreaSelection();
+        } else if (!selectionPreview.isEmpty()) {
+            record(new ArrayList<>(items));
+            for (int i = 0; i < items.size(); i++) items.set(i, displayItem(items.get(i)));
+            selectionPreview.clear();
+            changed();
+        } else if (gesture == Gesture.DRAW) {
             addItem(BoardItem.ink(points, penWidth));
         } else if ((gesture == Gesture.SHAPE || gesture == Gesture.CONNECT) && shape != null) {
             if (gesture == Gesture.CONNECT) selected = items.size();
@@ -1057,6 +1316,7 @@ final class BoardView extends View {
             quickConnect();
         } else if (beforeErase != null) {
             record(beforeErase);
+            removeEmptyGroups();
             changed();
         } else if (moving != null) {
             record(new ArrayList<>(items));
@@ -1114,6 +1374,10 @@ final class BoardView extends View {
         startPort = Connector.Port.AUTO;
         draggedLabel = -1;
         moving = null;
+        selectionPreview.clear();
+        selectionPoints.clear();
+        selectionDragged = false;
+        toggleIndex = -1;
         points.clear();
         preview.reset();
     }
@@ -1171,7 +1435,8 @@ final class BoardView extends View {
         if (dirty.isEmpty()) {
             return null;
         }
-        selected = -1;
+        removeEmptyGroups();
+        clearSelection();
         record(previous);
         changed();
         float left = (dirty.left - centerX) * scale() + getWidth() / 2f;

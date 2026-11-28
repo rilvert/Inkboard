@@ -62,4 +62,12 @@
     <string name="change_shape">Change shape</string>
     <string name="shape_copied">Shape copied</string>
     <string name="copy_first">Copy a shape before pasting.</string>
+    <string name="multi_select">Selection tools</string>
+    <string name="toggle_select">Tap to add or remove elements</string>
+    <string name="rectangle_select">Select with a rectangle</string>
+    <string name="lasso_select">Select with the lasso</string>
+    <string name="selection_actions">Selection actions</string>
+    <string name="group_selection">Group selection</string>
+    <string name="ungroup_selection">Ungroup selection</string>
+    <string name="delete_selection">Delete selection</string>
 </resources>
