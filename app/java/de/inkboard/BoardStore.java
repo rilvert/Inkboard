@@ -1,0 +1,79 @@
+package de.inkboard;
+
+import android.util.AtomicFile;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+final class BoardStore {
+    static final class State {
+        final List<BoardItem> items;
+        final float centerX, centerY, zoom;
+
+        State(List<BoardItem> items, float centerX, float centerY, float zoom) {
+            this.items = new ArrayList<>(items);
+            this.centerX = centerX;
+            this.centerY = centerY;
+            this.zoom = zoom;
+        }
+    }
+
+    private final AtomicFile file;
+
+    BoardStore(File directory) {
+        file = new AtomicFile(new File(directory, "board.json"));
+    }
+
+    State read() throws IOException, JSONException {
+        byte[] bytes;
+        try {
+            bytes = file.readFully();
+        } catch (FileNotFoundException missing) {
+            if (file.getBaseFile().exists()) {
+                throw missing;
+            }
+            return new State(new ArrayList<>(), 0, 0, 1);
+        }
+        JSONObject root = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+        JSONArray values = root.getJSONArray("items");
+        List<BoardItem> items = new ArrayList<>();
+        for (int i = 0; i < values.length(); i++) {
+            items.add(BoardItem.fromJson(values.getJSONObject(i)));
+        }
+        return new State(items, (float) root.getDouble("centerX"),
+                (float) root.getDouble("centerY"), (float) root.getDouble("zoom"));
+    }
+
+    boolean write(State state) {
+        FileOutputStream output = null;
+        try {
+            JSONArray items = new JSONArray();
+            for (BoardItem item : state.items) {
+                items.put(item.toJson());
+            }
+            JSONObject root = new JSONObject()
+                    .put("items", items).put("centerX", state.centerX)
+                    .put("centerY", state.centerY).put("zoom", state.zoom);
+            output = file.startWrite();
+            output.write(root.toString().getBytes(StandardCharsets.UTF_8));
+            file.finishWrite(output);
+            return true;
+        } catch (IOException | JSONException error) {
+            if (output != null) {
+                file.failWrite(output);
+            }
+            Log.e("Inkboard", "Could not save the board", error);
+            return false;
+        }
+    }
+}
