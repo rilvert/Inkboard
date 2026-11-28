@@ -11,6 +11,7 @@ import android.graphics.PointF;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.SystemClock;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -24,6 +25,7 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.List;
@@ -43,6 +45,10 @@ final class BoardView extends View {
     private final Runnable onEdit;
     private final Runnable onInteraction;
     private final Consumer<BoardItem> openDocument;
+    private final Consumer<BoardItem> editShape;
+    private final BiConsumer<BoardItem, PointF> showContextActions;
+    private final Runnable longPress = this::openContextActions;
+    private final int touchSlop, doubleTapSlop;
     private final Function<BoardItem, Bitmap> thumbnail;
     private final BoardOverview overview;
     private final Map<String, BoardItem> nodes = new HashMap<>();
@@ -76,16 +82,27 @@ final class BoardView extends View {
     private BoardItem lastBendTap;
     private long lastBendTapTime;
     private ArrayList<BoardItem> beforeErase;
+    private BoardItem clipboard, lastShapeTap;
+    private PointF lastShapeTapPosition;
+    private long lastShapeTapTime;
+    private boolean pendingLongPress;
+    private PointF pressPosition;
 
     BoardView(Context context, BoardStore.State state, boolean booxDevice,
               Runnable onEdit, Runnable onInteraction, Consumer<BoardItem> openDocument,
-              Function<BoardItem, Bitmap> thumbnail) {
+              Function<BoardItem, Bitmap> thumbnail, Consumer<BoardItem> editShape,
+              BiConsumer<BoardItem, PointF> showContextActions) {
         super(context);
         this.booxDevice = booxDevice;
         this.onEdit = onEdit;
         this.onInteraction = onInteraction;
         this.openDocument = openDocument;
+        this.editShape = editShape;
+        this.showContextActions = showContextActions;
         this.thumbnail = thumbnail;
+        ViewConfiguration gestures = ViewConfiguration.get(context);
+        touchSlop = gestures.getScaledTouchSlop();
+        doubleTapSlop = gestures.getScaledDoubleTapSlop();
         density = getResources().getDisplayMetrics().density;
         overview = new BoardOverview(density, this::resolved);
         items = new ArrayList<>(state.items);
@@ -100,6 +117,7 @@ final class BoardView extends View {
 
     void setTool(Tool next) {
         cancelGesture();
+        lastShapeTap = null;
         clearPortPreview();
         tool = next;
         if (tool != Tool.SELECT) {
@@ -130,6 +148,13 @@ final class BoardView extends View {
     protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
         overview.layout(width, height);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        stopLongPress();
+        lastShapeTap = null;
+        super.onDetachedFromWindow();
     }
 
     void setPenWidth(float width) { penWidth = width; }
@@ -231,6 +256,26 @@ final class BoardView extends View {
         addItem(BoardItem.markdown(x, y, title, source));
         selected = items.size() - 1;
         onInteraction.run();
+    }
+
+    BoardItem copiedShape() { return clipboard; }
+
+    void copyShape(BoardItem item) {
+        if (item != null && item.isNode()) clipboard = item;
+    }
+
+    void pasteShape(PointF position) {
+        if (clipboard == null) return;
+        selected = items.size();
+        addItem(clipboard.copyAt(position));
+    }
+
+    void changeShape(BoardItem item, BoardItem.Kind replacement) {
+        int index = items.indexOf(item);
+        if (index < 0 || !item.isNode() || item.kind == replacement) return;
+        record(new ArrayList<>(items));
+        items.set(index, item.withShape(replacement));
+        changed();
     }
 
     void editLabel(BoardItem item, String text) {
@@ -335,6 +380,11 @@ final class BoardView extends View {
     private float scale() { return density * zoom; }
     private float worldX(float x) { return centerX + (x - getWidth() / 2f) / scale(); }
     private float worldY(float y) { return centerY + (y - getHeight() / 2f) / scale(); }
+
+    PointF viewportPoint(PointF world) {
+        return new PointF(getWidth() / 2f + (world.x - centerX) * scale(),
+                getHeight() / 2f + (world.y - centerY) * scale());
+    }
 
     private static float clampZoom(float zoom) {
         return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom));
@@ -491,6 +541,8 @@ final class BoardView extends View {
                 }
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
+                stopLongPress();
+                lastShapeTap = null;
                 if (gesture != Gesture.NONE && gesture != Gesture.MINIMAP && secondPointer < 0 && isFinger(event, index)) {
                     int first = event.findPointerIndex(pointer);
                     if (first >= 0 && isFinger(event, first)) {
@@ -608,6 +660,12 @@ final class BoardView extends View {
             erase(startX, startY);
         } else if (tool == Tool.SELECT) {
             startSelection();
+            BoardItem chosen = selectedItem();
+            if (gesture == Gesture.PAN || gesture == Gesture.MOVE && chosen != null && chosen.isNode()) {
+                pressPosition = new PointF(lastX, lastY);
+                pendingLongPress = true;
+                postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
+            }
         } else if (tool == Tool.PEN) {
             gesture = Gesture.DRAW;
             points.add(new PointF(startX, startY));
@@ -619,8 +677,39 @@ final class BoardView extends View {
                 if (arrowStart != null) startPort = nearbyPort(arrowStart, new PointF(startX, startY));
             }
         }
+        if (!pendingLongPress) lastShapeTap = null;
         onInteraction.run();
         invalidate();
+    }
+
+    private void openContextActions() {
+        if (!pendingLongPress) return;
+        BoardItem item = selectedItem();
+        PointF position = new PointF(startX, startY);
+        clearPreview(false);
+        resetGesture();
+        lastShapeTap = null;
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        showContextActions.accept(item, position);
+    }
+
+    private void stopLongPress() {
+        if (!pendingLongPress) return;
+        pendingLongPress = false;
+        removeCallbacks(longPress);
+    }
+
+    private void tapShape(BoardItem item, PointF position) {
+        long now = SystemClock.uptimeMillis();
+        if (lastShapeTap == item && now - lastShapeTapTime <= ViewConfiguration.getDoubleTapTimeout()
+                && near(position, lastShapeTapPosition, doubleTapSlop)) {
+            lastShapeTap = null;
+            editShape.accept(item);
+        } else {
+            lastShapeTap = item;
+            lastShapeTapTime = now;
+            lastShapeTapPosition = position;
+        }
     }
 
     private void startSelection() {
@@ -720,6 +809,12 @@ final class BoardView extends View {
         }
         float x = event.getX(index);
         float y = event.getY(index);
+        if (pendingLongPress && !near(pressPosition, new PointF(x, y), touchSlop)) {
+            stopLongPress();
+            lastShapeTap = null;
+        }
+        // A held finger or small stylus jitter must not start moving the board or the shape.
+        if (pendingLongPress) return;
         switch (gesture) {
             case MINIMAP:
                 jumpOnMinimap(x, y);
@@ -951,6 +1046,8 @@ final class BoardView extends View {
 
     private void finish() {
         BoardItem tapped = gesture == Gesture.MOVE && moving == null ? selectedItem() : null;
+        boolean shapeTap = pendingLongPress && tapped != null && tapped.isNode();
+        PointF tapPosition = pressPosition;
         if (gesture == Gesture.DRAW) {
             addItem(BoardItem.ink(points, penWidth));
         } else if ((gesture == Gesture.SHAPE || gesture == Gesture.CONNECT) && shape != null) {
@@ -972,7 +1069,11 @@ final class BoardView extends View {
         }
         clearPreview(false);
         resetGesture();
-        if (tapped != null && tapped.kind == BoardItem.Kind.MARKDOWN) openDocument.accept(tapped);
+        if (shapeTap) tapShape(tapped, tapPosition);
+        else {
+            lastShapeTap = null;
+            if (tapped != null && tapped.kind == BoardItem.Kind.MARKDOWN) openDocument.accept(tapped);
+        }
     }
 
     private void tapBend() {
@@ -989,6 +1090,7 @@ final class BoardView extends View {
     }
 
     void cancelGesture() {
+        lastShapeTap = null;
         if (gesture == Gesture.NONE) {
             return;
         }
@@ -1017,6 +1119,7 @@ final class BoardView extends View {
     }
 
     private void resetGesture() {
+        stopLongPress();
         if (gesture == Gesture.MINIMAP) overview.endDrag();
         pointer = secondPointer = -1;
         viewportChanged = false;

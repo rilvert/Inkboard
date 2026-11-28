@@ -57,4 +57,9 @@
     <string name="dashed">Gestrichelte Linie</string>
     <string name="line_jumps">Linienbrücken (gerade und rechtwinklig)</string>
     <string name="reset_path">Verlauf zurücksetzen</string>
+    <string name="copy_shape">Form kopieren</string>
+    <string name="paste_shape">Form einfügen</string>
+    <string name="change_shape">Form ändern</string>
+    <string name="shape_copied">Form kopiert</string>
+    <string name="copy_first">Kopiere zuerst eine Form.</string>
 </resources>

@@ -83,6 +83,15 @@ final class BoardItem {
                 UUID.randomUUID().toString(), from, to, title, connector);
     }
 
+    BoardItem withShape(Kind replacement) {
+        return new BoardItem(replacement, x, y, endX, endY, width, null, text, id, "", "", "");
+    }
+
+    BoardItem copyAt(PointF center) {
+        PointF originalCenter = center();
+        return moved(center.x - originalCenter.x, center.y - originalCenter.y).withIdentity();
+    }
+
     BoardItem withText(String value) {
         return new BoardItem(kind, x, y, endX, endY, width, points, value, id, from, to, title, connector);
     }

@@ -57,4 +57,9 @@
     <string name="dashed">Dashed line</string>
     <string name="line_jumps">Line jumps (straight and right-angle)</string>
     <string name="reset_path">Reset path</string>
+    <string name="copy_shape">Copy shape</string>
+    <string name="paste_shape">Paste shape</string>
+    <string name="change_shape">Change shape</string>
+    <string name="shape_copied">Shape copied</string>
+    <string name="copy_first">Copy a shape before pasting.</string>
 </resources>

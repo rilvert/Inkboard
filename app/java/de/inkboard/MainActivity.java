@@ -23,8 +23,11 @@ import android.text.InputType;
 import android.view.DragAndDropPermissions;
 import android.view.DragEvent;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.ArrayAdapter;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -33,6 +36,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Spinner;
@@ -49,8 +53,10 @@ import java.util.EnumMap;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
 import org.json.JSONException;
+import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
     private static final String PREFERENCES = "inkboard";
@@ -77,7 +83,7 @@ public final class MainActivity extends Activity {
     private MarkdownWebView reader;
     private View documentScreen;
     private BoardItem openedDocument;
-    private String restoreDocument;
+    private String restoreDocument, restoreClipboard;
     private boolean resumed;
     private boolean nativeAvailable = true;
     private boolean saveFailed;
@@ -100,6 +106,7 @@ public final class MainActivity extends Activity {
         if (state != null) {
             tool = BoardView.Tool.valueOf(state.getString("tool", BoardView.Tool.PEN.name()));
             restoreDocument = state.getString("document");
+            restoreClipboard = state.getString("shapeClipboard");
         }
         store = new BoardStore(getFilesDir());
         frame = new FrameLayout(this);
@@ -112,6 +119,13 @@ public final class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle out) {
         out.putString("tool", tool.name());
         if (openedDocument != null) out.putString("document", openedDocument.id);
+        try {
+            BoardItem copy = board == null ? null : board.copiedShape();
+            String value = copy == null ? restoreClipboard : copy.toJson().toString();
+            if (value != null) out.putString("shapeClipboard", value);
+        } catch (JSONException error) {
+            android.util.Log.w("Inkboard", "Could not save the shape clipboard", error);
+        }
         super.onSaveInstanceState(out);
     }
 
@@ -153,7 +167,15 @@ public final class MainActivity extends Activity {
     private void createBoard(BoardStore.State state) {
         thumbnails = new MarkdownThumbnails(frame, () -> board.invalidate());
         board = new BoardView(this, state, booxDevice, this::boardChanged, this::updateInteraction,
-                this::openDocument, thumbnails::get);
+                this::openDocument, thumbnails::get, this::editShapeAt, this::showShapeActions);
+        if (restoreClipboard != null) {
+            try {
+                board.copyShape(BoardItem.fromJson(new JSONObject(restoreClipboard)));
+            } catch (JSONException | IllegalArgumentException error) {
+                android.util.Log.w("Inkboard", "Could not restore the shape clipboard", error);
+            }
+            restoreClipboard = null;
+        }
         board.setOnDragListener((view, event) -> receiveDrop(event));
         board.setTool(tool);
         board.setPenWidth(penWidth);
@@ -632,13 +654,126 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseInsertStep(BoardItem item) {
+        chooseFlowShape(R.string.insert_step, null, kind -> board.insertStep(item, kind));
+    }
+
+    private void chooseFlowShape(int title, BoardItem.Kind selected, Consumer<BoardItem.Kind> action) {
         BoardItem.Kind[] kinds = {BoardItem.Kind.RECTANGLE, BoardItem.Kind.DIAMOND, BoardItem.Kind.ELLIPSE};
-        String[] options = {getString(R.string.rectangle), getString(R.string.diamond), getString(R.string.ellipse)};
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.insert_step)
-                .setItems(options, (dialog, index) -> board.insertStep(item, kinds[index]))
+        int[] labels = {R.string.rectangle, R.string.diamond, R.string.ellipse};
+        int[] icons = {R.drawable.ic_rectangle, R.drawable.ic_diamond, R.drawable.ic_ellipse};
+        LinearLayout panel = row(16);
+        panel.setPadding(dp(16), dp(6), dp(16), dp(6));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(panel)
                 .setNegativeButton(R.string.cancel, null)
-                .show();
+                .create();
+        for (int i = 0; i < kinds.length; i++) {
+            BoardItem.Kind choice = kinds[i];
+            ImageButton button = icon(icons[i], labels[i], () -> {
+                dialog.dismiss();
+                action.accept(choice);
+            });
+            setIconSelected(button, choice == selected);
+            panel.addView(button);
+        }
+        dialog.show();
+    }
+
+    private void showShapeActions(BoardItem item, PointF position) {
+        if (item == null && board.copiedShape() == null) {
+            Toast.makeText(this, R.string.copy_first, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        LinearLayout menu = row(4);
+        menu.setPadding(dp(4), dp(4), dp(4), dp(4));
+        PopupWindow popup = newBoardPopup(menu);
+        if (item == null) {
+            menu.addView(icon(R.drawable.ic_paste_shape, R.string.paste_shape, () -> {
+                popup.dismiss();
+                board.pasteShape(position);
+            }));
+        } else {
+            menu.addView(icon(R.drawable.ic_copy_shape, R.string.copy_shape, () -> {
+                popup.dismiss();
+                board.copyShape(item);
+                Toast.makeText(this, R.string.shape_copied, Toast.LENGTH_SHORT).show();
+            }));
+            menu.addView(icon(R.drawable.ic_change_shape, R.string.change_shape, () -> {
+                popup.dismiss();
+                chooseFlowShape(R.string.change_shape, item.kind, kind -> board.changeShape(item, kind));
+            }));
+        }
+        showBoardPopup(popup, menu, position, false);
+    }
+
+    private void editShapeAt(BoardItem item) {
+        LinearLayout editor = row(4);
+        EditText input = new EditText(this);
+        input.setSingleLine();
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        input.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        input.setHint(R.string.label_hint);
+        input.setContentDescription(getString(R.string.edit_label));
+        input.setGravity(Gravity.CENTER);
+        input.setTextSize(16);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(80)});
+        input.setText(item.text);
+        input.setSelection(input.length());
+
+        PointF center = item.center();
+        float onScreenWidth = Math.abs(board.viewportPoint(new PointF(item.x + item.endX, item.y)).x
+                - board.viewportPoint(new PointF(item.x, item.y)).x);
+        int available = Math.min(dp(330), Math.max(dp(96), frame.getWidth() - dp(66)));
+        int textWidth = Math.min(available, Math.max(dp(96), Math.round(onScreenWidth) - dp(48)));
+        editor.addView(input, new LinearLayout.LayoutParams(textWidth, dp(48)));
+        PopupWindow popup = newBoardPopup(editor);
+        popup.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
+        popup.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        popup.setOnDismissListener(() -> board.editLabel(item, input.getText().toString().trim()));
+        editor.addView(icon(R.drawable.ic_apply, R.string.save, popup::dismiss));
+        input.setOnEditorActionListener((field, action, event) -> {
+            boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == KeyEvent.ACTION_UP;
+            if (action != EditorInfo.IME_ACTION_DONE && !enter) return false;
+            popup.dismiss();
+            return true;
+        });
+        showBoardPopup(popup, editor, center, true);
+        input.requestFocus();
+        input.post(() -> {
+            if (popup.isShowing()) {
+                getSystemService(InputMethodManager.class).showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+            }
+        });
+    }
+
+    private PopupWindow newBoardPopup(View content) {
+        GradientDrawable border = new GradientDrawable();
+        border.setColor(Color.WHITE);
+        border.setStroke(dp(1), DARK);
+        border.setCornerRadius(dp(6));
+        PopupWindow popup = new PopupWindow(content, -2, -2, true);
+        popup.setBackgroundDrawable(border);
+        popup.setOutsideTouchable(true);
+        return popup;
+    }
+
+    private void showBoardPopup(PopupWindow popup, View content, PointF position, boolean centered) {
+        PointF onBoard = board.viewportPoint(position);
+        content.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+        int[] boardLocation = new int[2];
+        int[] frameLocation = new int[2];
+        board.getLocationInWindow(boardLocation);
+        frame.getLocationInWindow(frameLocation);
+        int left = boardLocation[0] + Math.round(onBoard.x) - content.getMeasuredWidth() / 2;
+        int touchY = boardLocation[1] + Math.round(onBoard.y);
+        int top = centered ? touchY - content.getMeasuredHeight() / 2 : touchY - content.getMeasuredHeight() - dp(8);
+        if (!centered && top < frameLocation[1]) top = touchY + dp(8);
+        left = Math.max(frameLocation[0], Math.min(left, frameLocation[0] + frame.getWidth() - content.getMeasuredWidth()));
+        top = Math.max(frameLocation[1], Math.min(top, frameLocation[1] + frame.getHeight() - content.getMeasuredHeight()));
+        popup.showAtLocation(frame, Gravity.TOP | Gravity.LEFT, left, top);
     }
 
     private void chooseConnectionLabel(BoardItem item) {
