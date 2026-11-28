@@ -28,4 +28,17 @@
     <string name="save_error">Das Board konnte lokal nicht gespeichert werden.</string>
     <string name="native_on">BOOX-Stift aktiv · Finger verschiebt</string>
     <string name="native_off">Android-Stifteingabe · Finger verschiebt</string>
+    <string name="arrow">Pfeil</string>
+    <string name="diamond">Entscheidungsraute</string>
+    <string name="edit_label">Beschriftung bearbeiten</string>
+    <string name="label_hint">Beschriftung eingeben …</string>
+    <string name="import_markdown">Markdown importieren</string>
+    <string name="open_markdown">Markdown öffnen</string>
+    <string name="back_to_board">Zurück zum Board</string>
+    <string name="source_only">Nur Quelltext</string>
+    <string name="source_and_preview">Quelltext und Vorschau</string>
+    <string name="preview_only">Nur Vorschau</string>
+    <string name="import_failed">Import fehlgeschlagen. Wähle eine Markdown-Datei bis 1 MB.</string>
+    <string name="diagram_error">Das Mermaid-Diagramm konnte nicht gerendert werden.</string>
+    <string name="minimap">Minimap</string>
 </resources>

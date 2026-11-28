@@ -1,0 +1,14 @@
+{
+  "name": "inkboard-markdown-view",
+  "private": true,
+  "scripts": {
+    "build": "esbuild reader.js --bundle --minify --log-level=warning --splitting --format=esm --target=chrome100 --chunk-names=chunks/[name]-[hash]"
+  },
+  "dependencies": {
+    "markdown-it": "15.0.3",
+    "mermaid": "12.3.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

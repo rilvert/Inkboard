@@ -13,9 +13,13 @@ java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}"
 export PATH="${java_bin:+$java_bin:}$PATH"
 
 mkdir -p .build
+npm --prefix web ci --no-audit --no-fund
 work_dir="$(mktemp -d .build/package.XXXXXXXX)"
 trap 'rm -rf -- "$work_dir"' EXIT
 mkdir "$work_dir/classes" "$work_dir/dex" "$work_dir/generated"
+mkdir -p "$work_dir/assets/markdown"
+npm --prefix web run build -- --outdir="$PWD/$work_dir/assets/markdown"
+cp web/index.html web/reader.css "$work_dir/assets/markdown/"
 
 mkdir -p .build/dependencies "$work_dir/lib"
 dependencies=()
@@ -55,7 +59,7 @@ done
 
 "$tools/aapt2" compile --dir app/res -o "$work_dir/resources.zip"
 "$tools/aapt2" link -I "$platform" --manifest app/AndroidManifest.xml \
-    --java "$work_dir/generated" -o "$work_dir/unsigned.apk" "$work_dir/resources.zip"
+    -A "$work_dir/assets" --java "$work_dir/generated" -o "$work_dir/unsigned.apk" "$work_dir/resources.zip"
 javac --release 8 -encoding UTF-8 -classpath "$classpath" \
     -d "$work_dir/classes" app/java/de/inkboard/*.java "$work_dir/generated/de/inkboard/R.java"
 jar --create --file "$work_dir/classes.jar" -C "$work_dir/classes" .

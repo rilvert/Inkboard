@@ -2,18 +2,26 @@ package de.inkboard;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.database.Cursor;
 import android.graphics.Color;
+import android.graphics.PointF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
 import android.os.LocaleList;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.view.DragAndDropPermissions;
+import android.view.DragEvent;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
@@ -27,7 +35,12 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.EnumMap;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -39,6 +52,9 @@ public final class MainActivity extends Activity {
     private static final String PREFERENCES = "inkboard";
     private static final String LANGUAGE = "language";
     private static final String PEN_WIDTH = "pen_width";
+    private static final String MINIMAP = "minimap";
+    private static final int IMPORT_MARKDOWN = 1;
+    private static final int MAX_MARKDOWN_BYTES = 1024 * 1024;
     private static final int DARK = 0xff202020;
     private static final int BORDER = 0xffb0b0b0;
     private static final ExecutorService STORAGE = Executors.newSingleThreadExecutor();
@@ -49,10 +65,15 @@ public final class MainActivity extends Activity {
     private BoardView board;
     private BoardStore store;
     private BooxPen booxPen;
-    private ImageButton undo, redo, noteAction;
+    private ImageButton undo, redo, editAction, openAction, minimap;
     private ImageView nativeIndicator;
     private TextView zoom, width, status;
     private BoardView.Tool tool = BoardView.Tool.PEN;
+    private MarkdownThumbnails thumbnails;
+    private MarkdownWebView reader;
+    private View documentScreen;
+    private BoardItem openedDocument;
+    private String restoreDocument;
     private boolean resumed;
     private boolean nativeAvailable = true;
     private boolean saveFailed;
@@ -74,6 +95,7 @@ public final class MainActivity extends Activity {
         penWidth = Math.max(1, Math.min(12, preferences().getInt(PEN_WIDTH, 3)));
         if (state != null) {
             tool = BoardView.Tool.valueOf(state.getString("tool", BoardView.Tool.PEN.name()));
+            restoreDocument = state.getString("document");
         }
         store = new BoardStore(getFilesDir());
         frame = new FrameLayout(this);
@@ -85,6 +107,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle out) {
         out.putString("tool", tool.name());
+        if (openedDocument != null) out.putString("document", openedDocument.id);
         super.onSaveInstanceState(out);
     }
 
@@ -124,9 +147,13 @@ public final class MainActivity extends Activity {
     }
 
     private void createBoard(BoardStore.State state) {
-        board = new BoardView(this, state, booxDevice, this::boardChanged, this::updateInteraction);
+        thumbnails = new MarkdownThumbnails(frame, () -> board.invalidate());
+        board = new BoardView(this, state, booxDevice, this::boardChanged, this::updateInteraction,
+                this::openDocument, thumbnails::get);
+        board.setOnDragListener((view, event) -> receiveDrop(event));
         board.setTool(tool);
         board.setPenWidth(penWidth);
+        board.setMinimapVisible(preferences().getBoolean(MINIMAP, true));
         if (booxDevice) {
             booxPen = new BooxPen(board, () -> {
                 nativeAvailable = false;
@@ -137,6 +164,7 @@ public final class MainActivity extends Activity {
         }
 
         LinearLayout root = new LinearLayout(this);
+        root.setBackgroundColor(Color.WHITE);
         root.setOrientation(LinearLayout.VERTICAL);
         root.addView(header());
         root.addView(separator());
@@ -148,6 +176,15 @@ public final class MainActivity extends Activity {
         frame.removeAllViews();
         frame.addView(root);
         chooseTool(tool);
+        if (restoreDocument != null) {
+            for (BoardItem item : state.items) {
+                if (item.kind == BoardItem.Kind.MARKDOWN && restoreDocument.equals(item.id)) {
+                    openDocument(item);
+                    break;
+                }
+            }
+            restoreDocument = null;
+        }
     }
 
     private View header() {
@@ -165,6 +202,7 @@ public final class MainActivity extends Activity {
         redo = icon(R.drawable.ic_redo, R.string.redo, board::redo);
         bar.addView(undo);
         bar.addView(redo);
+        bar.addView(icon(R.drawable.ic_import, R.string.import_markdown, this::pickMarkdown));
         bar.addView(icon(R.drawable.ic_language, R.string.language, this::chooseLanguage));
         return bar;
     }
@@ -180,17 +218,22 @@ public final class MainActivity extends Activity {
         addTool(bar, BoardView.Tool.PEN, R.drawable.ic_pen, R.string.pen);
         addTool(bar, BoardView.Tool.RECTANGLE, R.drawable.ic_rectangle, R.string.rectangle);
         addTool(bar, BoardView.Tool.ELLIPSE, R.drawable.ic_ellipse, R.string.ellipse);
+        addTool(bar, BoardView.Tool.DIAMOND, R.drawable.ic_diamond, R.string.diamond);
         addTool(bar, BoardView.Tool.LINE, R.drawable.ic_line, R.string.line);
+        addTool(bar, BoardView.Tool.ARROW, R.drawable.ic_arrow, R.string.arrow);
         addTool(bar, BoardView.Tool.ERASER, R.drawable.ic_eraser, R.string.eraser);
         bar.addView(toolDivider());
         bar.addView(icon(R.drawable.ic_note, R.string.add_note, () -> showNote(null)));
-        noteAction = icon(R.drawable.ic_edit_note, R.string.edit_note, () -> {
-            BoardItem note = board.selectedNote();
-            if (note != null) {
-                showNote(note);
-            }
+        editAction = icon(R.drawable.ic_edit_note, R.string.edit_label, () -> {
+            BoardItem item = board.selectedItem();
+            if (item != null && item.canLabel()) showNote(item);
         });
-        bar.addView(noteAction);
+        bar.addView(editAction);
+        openAction = icon(R.drawable.ic_preview, R.string.open_markdown, () -> {
+            BoardItem item = board.selectedItem();
+            if (item != null && item.kind == BoardItem.Kind.MARKDOWN) openDocument(item);
+        });
+        bar.addView(openAction);
         scroller.addView(bar);
         return scroller;
     }
@@ -222,6 +265,13 @@ public final class MainActivity extends Activity {
         bar.addView(icon(R.drawable.ic_plus, R.string.zoom_in, () -> board.zoomBy(1.25f)));
         bar.addView(icon(R.drawable.ic_fit, R.string.fit, board::fit));
         bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        minimap = icon(R.drawable.ic_minimap, R.string.minimap, () -> {
+            boolean visible = !board.minimapVisible();
+            board.setMinimapVisible(visible);
+            preferences().edit().putBoolean(MINIMAP, visible).apply();
+            updateInteraction();
+        });
+        bar.addView(minimap);
         width = action("", R.string.width, this::chooseWidth);
         width.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_width, 0, 0, 0);
         width.setCompoundDrawablePadding(dp(7));
@@ -271,11 +321,16 @@ public final class MainActivity extends Activity {
     }
 
     private void configureAction(View button, int description, Runnable callback) {
-        button.setContentDescription(getString(description));
-        button.setTooltipText(getString(description));
+        setActionTitle(button, description);
         button.setBackground(background(false, false));
         button.setOnClickListener(view -> callback.run());
         button.setFocusable(true);
+    }
+
+    private void setActionTitle(View button, int description) {
+        String title = getString(description);
+        button.setContentDescription(title);
+        button.setTooltipText(title);
     }
 
     private TextView action(String text, int description, Runnable callback) {
@@ -313,11 +368,15 @@ public final class MainActivity extends Activity {
         for (BoardView.Tool choice : tools.keySet()) {
             ImageButton button = tools.get(choice);
             boolean active = choice == next;
-            button.setSelected(active);
-            button.setColorFilter(active ? Color.WHITE : DARK);
-            button.setBackground(background(active, false));
+            setIconSelected(button, active);
         }
         updateInteraction();
+    }
+
+    private void setIconSelected(ImageButton button, boolean active) {
+        button.setSelected(active);
+        button.setColorFilter(active ? Color.WHITE : DARK);
+        button.setBackground(background(active, false));
     }
 
     private void updateControls() {
@@ -327,10 +386,18 @@ public final class MainActivity extends Activity {
         enable(undo, board.canUndo());
         enable(redo, board.canRedo());
         zoom.setText(getString(R.string.zoom_percent, board.zoomPercent()));
+        if (minimap.isSelected() != board.minimapVisible()) {
+            setIconSelected(minimap, board.minimapVisible());
+        }
         width.setText(String.valueOf(penWidth));
         width.setContentDescription(getString(R.string.width_value, penWidth));
         width.setTooltipText(getString(R.string.width_value, penWidth));
-        enable(noteAction, board.selectedNote() != null);
+        BoardItem selected = board.selectedItem();
+        enable(editAction, selected != null && selected.canLabel());
+        setActionTitle(editAction, selected != null && selected.kind == BoardItem.Kind.NOTE
+                ? R.string.edit_note : R.string.edit_label);
+        openAction.setVisibility(selected != null && selected.kind == BoardItem.Kind.MARKDOWN
+                ? View.VISIBLE : View.GONE);
         status.setVisibility(saveFailed ? View.VISIBLE : View.GONE);
         if (nativeIndicator != null) {
             boolean nativePen = nativeAvailable && tool == BoardView.Tool.PEN;
@@ -378,7 +445,7 @@ public final class MainActivity extends Activity {
         if (booxPen == null) {
             return;
         }
-        if (resumed && hasWindowFocus() && nativeAvailable && board.wantsNativePen()) {
+        if (resumed && documentScreen == null && hasWindowFocus() && nativeAvailable && board.wantsNativePen()) {
             booxPen.sync();
         } else if (booxPen.isActive()) {
             booxPen.stop();
@@ -474,13 +541,14 @@ public final class MainActivity extends Activity {
 
     private void showNote(BoardItem existing) {
         EditText input = new EditText(this);
-        input.setHint(R.string.note_hint);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        input.setMinLines(3);
-        input.setMaxLines(6);
+        boolean label = existing != null && existing.kind != BoardItem.Kind.NOTE;
+        input.setHint(label ? R.string.label_hint : R.string.note_hint);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                | (label ? 0 : InputType.TYPE_TEXT_FLAG_MULTI_LINE));
+        input.setMinLines(label ? 1 : 3);
+        input.setMaxLines(label ? 1 : 6);
         input.setGravity(Gravity.TOP);
-        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(500)});
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(label ? 80 : 500)});
         if (existing != null) {
             input.setText(existing.text);
             input.setSelection(input.length());
@@ -489,23 +557,184 @@ public final class MainActivity extends Activity {
         panel.setPadding(dp(22), 0, dp(22), 0);
         panel.addView(input, new FrameLayout.LayoutParams(-1, -2));
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(existing == null ? R.string.add_note : R.string.edit_note)
+                .setTitle(existing == null ? R.string.add_note : label ? R.string.edit_label : R.string.edit_note)
                 .setView(panel)
                 .setNegativeButton(R.string.cancel, null)
                 .setPositiveButton(R.string.save, (alert, which) -> {
                     String text = input.getText().toString().trim();
-                    if (!text.isEmpty()) {
-                        if (existing == null) {
-                            chooseTool(BoardView.Tool.SELECT);
-                            board.addNote(text);
-                        } else {
-                            board.editNote(existing, text);
-                        }
+                    if (existing != null && (label || !text.isEmpty())) {
+                        board.editLabel(existing, text);
+                    } else if (existing == null && !text.isEmpty()) {
+                        chooseTool(BoardView.Tool.SELECT);
+                        board.addNote(text);
                     }
                 }).create();
         input.requestFocus();
         dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         dialog.show();
+    }
+
+    private void pickMarkdown() {
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        picker.setType("*/*");
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(picker, IMPORT_MARKDOWN);
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == IMPORT_MARKDOWN && result == RESULT_OK && data != null) {
+            importMarkdown(uris(data.getClipData(), data.getData()), null, null);
+        }
+    }
+
+    private boolean receiveDrop(DragEvent event) {
+        if (event.getAction() == DragEvent.ACTION_DRAG_STARTED) {
+            return event.getClipDescription() != null
+                    && (event.getClipDescription().hasMimeType("text/*")
+                    || event.getClipDescription().hasMimeType("application/*"));
+        }
+        if (event.getAction() == DragEvent.ACTION_DROP) {
+            List<Uri> files = uris(event.getClipData(), null);
+            if (files.isEmpty()) return false;
+            PointF position = board.documentDropPosition(event.getX(), event.getY());
+            importMarkdown(files, requestDragAndDropPermissions(event), position);
+        }
+        return true;
+    }
+
+    private static List<Uri> uris(ClipData clip, Uri single) {
+        List<Uri> result = new ArrayList<>();
+        if (single != null) result.add(single);
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null && !result.contains(uri)) result.add(uri);
+            }
+        }
+        return result;
+    }
+
+    private void importMarkdown(List<Uri> files, DragAndDropPermissions permissions, PointF position) {
+        STORAGE.execute(() -> {
+            try {
+                for (Uri uri : files) {
+                    try {
+                        if (!"content".equals(uri.getScheme())) throw new IOException("Invalid source");
+                        String name = fileName(uri);
+                        String lower = name.toLowerCase(Locale.ROOT);
+                        if (!lower.endsWith(".md") && !lower.endsWith(".markdown") && !lower.endsWith(".mdown")) {
+                            throw new IOException("Not Markdown");
+                        }
+                        String content = readMarkdown(uri);
+                        runOnUiThread(() -> {
+                            if (isDestroyed() || board == null) return;
+                            chooseTool(BoardView.Tool.SELECT);
+                            board.addDocument(name, content, position);
+                        });
+                    } catch (IOException | SecurityException failure) {
+                        runOnUiThread(() -> {
+                            if (!isDestroyed()) Toast.makeText(this, R.string.import_failed, Toast.LENGTH_LONG).show();
+                        });
+                    }
+                }
+            } finally {
+                if (permissions != null) permissions.release();
+            }
+        });
+    }
+
+    private String fileName(Uri uri) {
+        try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME},
+                null, null, null)) {
+            if (cursor != null && cursor.moveToFirst() && cursor.getString(0) != null) {
+                return cursor.getString(0);
+            }
+        }
+        String part = uri.getLastPathSegment();
+        return part == null ? "" : part;
+    }
+
+    private String readMarkdown(Uri uri) throws IOException {
+        try (InputStream input = getContentResolver().openInputStream(uri);
+             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            if (input == null) throw new IOException("Empty input");
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                if (output.size() + count > MAX_MARKDOWN_BYTES) throw new IOException("File too large");
+                output.write(buffer, 0, count);
+            }
+            String text = new String(output.toByteArray(), StandardCharsets.UTF_8);
+            return text.startsWith("\ufeff") ? text.substring(1) : text;
+        }
+    }
+
+    private void openDocument(BoardItem item) {
+        if (documentScreen != null) return;
+        openedDocument = item;
+        LinearLayout screen = new LinearLayout(this);
+        screen.setOrientation(LinearLayout.VERTICAL);
+        screen.setBackgroundColor(Color.WHITE);
+        LinearLayout header = row(4);
+        header.addView(icon(R.drawable.ic_back, R.string.back_to_board, this::closeDocument));
+        TextView title = label(item.title, 16);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        header.addView(title, new LinearLayout.LayoutParams(0, dp(54), 1));
+        String modeKey = "document_mode_" + item.id;
+        String[] modes = {"source", "split", "preview"};
+        int[] icons = {R.drawable.ic_source, R.drawable.ic_split, R.drawable.ic_preview};
+        int[] labels = {R.string.source_only, R.string.source_and_preview, R.string.preview_only};
+        String initial = preferences().getString(modeKey, "preview");
+        ImageButton[] buttons = new ImageButton[modes.length];
+        for (int i = 0; i < modes.length; i++) {
+            String mode = modes[i];
+            buttons[i] = icon(icons[i], labels[i], () -> {
+                preferences().edit().putString(modeKey, mode).apply();
+                reader.mode(mode);
+                for (int j = 0; j < modes.length; j++) setIconSelected(buttons[j], mode.equals(modes[j]));
+            });
+            setIconSelected(buttons[i], mode.equals(initial));
+            header.addView(buttons[i]);
+        }
+        screen.addView(header);
+        screen.addView(separator());
+        reader = new MarkdownWebView(this, false);
+        reader.mode(initial);
+        reader.show(item.text);
+        screen.addView(reader, new LinearLayout.LayoutParams(-1, 0, 1));
+        documentScreen = screen;
+        syncPen();
+        // Keep the board viewport and undo history in place under the document.
+        frame.addView(screen, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void closeDocument() {
+        if (documentScreen == null) return;
+        frame.removeView(documentScreen);
+        ((LinearLayout) documentScreen).removeView(reader);
+        reader.dispose();
+        documentScreen = null;
+        reader = null;
+        openedDocument = null;
+        syncPen();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (documentScreen != null) closeDocument();
+        else super.onBackPressed();
+    }
+
+    @Override
+    protected void onDestroy() {
+        closeDocument();
+        if (thumbnails != null) thumbnails.close();
+        super.onDestroy();
     }
 
     private int dp(float value) {

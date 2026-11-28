@@ -28,4 +28,17 @@
     <string name="save_error">Could not save the board locally.</string>
     <string name="native_on">BOOX pen active · Finger pans</string>
     <string name="native_off">Android pen input · Finger pans</string>
+    <string name="arrow">Arrow</string>
+    <string name="diamond">Decision diamond</string>
+    <string name="edit_label">Edit label</string>
+    <string name="label_hint">Type a label…</string>
+    <string name="import_markdown">Import Markdown</string>
+    <string name="open_markdown">Open Markdown</string>
+    <string name="back_to_board">Back to board</string>
+    <string name="source_only">Source only</string>
+    <string name="source_and_preview">Source and preview</string>
+    <string name="preview_only">Preview only</string>
+    <string name="import_failed">Could not import the file. Choose a Markdown file up to 1 MB.</string>
+    <string name="diagram_error">Could not render the Mermaid diagram.</string>
+    <string name="minimap">Minimap</string>
 </resources>

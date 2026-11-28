@@ -1,0 +1,39 @@
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { display: grid; grid-template-columns: minmax(0, 1fr); color: #181818; background: white; font: 16px/1.55 system-ui, sans-serif; }
+body[data-mode="split"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+body[data-mode="source"] #preview, body[data-mode="preview"] #source { display: none; }
+.pane { overflow: auto; min-height: 0; }
+#source { background: #f5f5f5; padding: 10px 0; }
+body[data-mode="split"] #source { border-right: 1px solid #9a9a9a; }
+#source button { display: grid; grid-template-columns: 4ch 1fr; gap: 10px; width: 100%; border: 0; background: transparent; color: inherit; text-align: left; font: 14px/1.6 monospace; padding: 1px 12px; cursor: pointer; }
+.line-number { text-align: right; color: #555; user-select: none; }
+.line-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+#source button.active { background: #dedede; box-shadow: inset 3px 0 #222; }
+article { max-width: 65ch; margin: 0 auto; padding: 16px clamp(12px, 4vw, 36px) 24px; overflow-wrap: anywhere; }
+article > :first-child { margin-top: 0; }
+h1, h2, h3 { line-height: 1.22; }
+h1 { font-size: 1.9em; }
+h2 { font-size: 1.45em; }
+h1, h2 { border-bottom: 1px solid #bbb; padding-bottom: .24em; }
+a { color: inherit; text-decoration: underline; }
+code { font: .9em monospace; background: #eee; padding: .15em .3em; }
+pre { background: #eee; padding: 10px; overflow: auto; }
+pre code { padding: 0; background: transparent; }
+table { border-collapse: collapse; display: block; overflow: auto; }
+th, td { border: 1px solid #999; padding: 4px 9px; }
+blockquote { margin-inline: 0; padding-inline-start: 12px; border-inline-start: 3px solid #929292; }
+img { max-width: 100%; }
+hr { border: 0; border-top: 1px solid #aaa; }
+.diagram { margin-block: 12px; overflow: auto; }
+.diagram svg { display: block; max-width: 100%; height: auto; }
+article .active { background: #e5e5e5; box-shadow: 0 0 0 3px #e5e5e5; }
+.sync-el, [data-line] { cursor: pointer; }
+.sync-indicator { fill: none; stroke: #232323; stroke-width: 2px; stroke-dasharray: 5 3; pointer-events: none; vector-effect: non-scaling-stroke; }
+body.thumbnail { font-size: 13px; }
+body.thumbnail article { padding: 12px 14px; }
+body.thumbnail .pane { overflow: hidden; }
+@media (max-width: 480px) and (orientation: portrait) {
+  body[data-mode="split"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); }
+  body[data-mode="split"] #source { border-right: 0; border-bottom: 1px solid #9a9a9a; }
+}

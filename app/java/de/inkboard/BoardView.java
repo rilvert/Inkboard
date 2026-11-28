@@ -1,6 +1,7 @@
 package de.inkboard;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -13,12 +14,17 @@ import android.view.View;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Iterator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.List;
 
 final class BoardView extends View {
-    enum Tool { SELECT, HAND, PEN, RECTANGLE, ELLIPSE, LINE, ERASER }
-    private enum Gesture { NONE, PAN, PINCH, DRAW, SHAPE, ERASE, MOVE }
+    enum Tool { SELECT, HAND, PEN, RECTANGLE, ELLIPSE, LINE, ERASER, DIAMOND, ARROW }
+    private enum Gesture { NONE, PAN, PINCH, DRAW, SHAPE, ERASE, MOVE, MINIMAP }
 
     private static final float MIN_ZOOM = 0.15f;
     private static final float MAX_ZOOM = 8f;
@@ -28,6 +34,10 @@ final class BoardView extends View {
     private final boolean booxDevice;
     private final Runnable onEdit;
     private final Runnable onInteraction;
+    private final Consumer<BoardItem> openDocument;
+    private final Function<BoardItem, Bitmap> thumbnail;
+    private final BoardOverview overview;
+    private final Map<String, BoardItem> nodes = new HashMap<>();
     private final ArrayList<BoardItem> items;
     private final ArrayDeque<ArrayList<BoardItem>> undo = new ArrayDeque<>();
     private final ArrayDeque<ArrayList<BoardItem>> redo = new ArrayDeque<>();
@@ -44,18 +54,24 @@ final class BoardView extends View {
     private float penWidth = 3f;
     private int pointer = -1, secondPointer = -1, selected = -1;
     private boolean nativeStylus;
+    private boolean minimapVisible;
     private boolean viewportChanged;
-    private BoardItem shape, moving;
+    private BoardItem shape, moving, arrowStart;
     private ArrayList<BoardItem> beforeErase;
 
     BoardView(Context context, BoardStore.State state, boolean booxDevice,
-              Runnable onEdit, Runnable onInteraction) {
+              Runnable onEdit, Runnable onInteraction, Consumer<BoardItem> openDocument,
+              Function<BoardItem, Bitmap> thumbnail) {
         super(context);
         this.booxDevice = booxDevice;
         this.onEdit = onEdit;
         this.onInteraction = onInteraction;
+        this.openDocument = openDocument;
+        this.thumbnail = thumbnail;
         density = getResources().getDisplayMetrics().density;
+        overview = new BoardOverview(density, this::resolved);
         items = new ArrayList<>(state.items);
+        rebuildNodes();
         centerX = state.centerX;
         centerY = state.centerY;
         zoom = clampZoom(state.zoom);
@@ -71,6 +87,30 @@ final class BoardView extends View {
             selected = -1;
         }
         invalidate();
+    }
+
+    boolean minimapVisible() {
+        return minimapVisible;
+    }
+
+    void setMinimapVisible(boolean visible) {
+        minimapVisible = visible;
+        if (gesture == Gesture.MINIMAP) cancelGesture();
+        invalidate();
+    }
+
+    boolean isMinimapHit(float x, float y) {
+        return minimapVisible && overview.hit(x, y);
+    }
+
+    Rect penExclusion() {
+        return minimapVisible ? new Rect(overview.hitBounds()) : new Rect();
+    }
+
+    @Override
+    protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+        super.onSizeChanged(width, height, oldWidth, oldHeight);
+        overview.layout(width, height);
     }
 
     void setPenWidth(float width) { penWidth = width; }
@@ -119,7 +159,7 @@ final class BoardView extends View {
         } else {
             RectF all = new RectF();
             for (BoardItem item : items) {
-                item.bounds(itemBounds);
+                resolved(item).bounds(itemBounds);
                 all.union(itemBounds);
             }
             centerX = all.centerX();
@@ -136,7 +176,7 @@ final class BoardView extends View {
         float x = centerX - BoardItem.NOTE_WIDTH / 2f;
         float y = centerY - 50;
         // Keep successive notes individually reachable.
-        while (hasNoteAt(x, y)) {
+        while (hasCardAt(BoardItem.Kind.NOTE, x, y)) {
             x += 24;
             y += 24;
         }
@@ -145,29 +185,57 @@ final class BoardView extends View {
         onInteraction.run();
     }
 
-    private boolean hasNoteAt(float x, float y) {
+    private boolean hasCardAt(BoardItem.Kind kind, float x, float y) {
         for (BoardItem item : items) {
-            if (item.kind == BoardItem.Kind.NOTE && item.x == x && item.y == y) {
+            if (item.kind == kind && item.x == x && item.y == y) {
                 return true;
             }
         }
         return false;
     }
 
-    BoardItem selectedNote() {
-        if (selected < 0 || items.get(selected).kind != BoardItem.Kind.NOTE) {
-            return null;
-        }
-        return items.get(selected);
+    BoardItem selectedItem() {
+        return selected < 0 ? null : items.get(selected);
     }
 
-    void editNote(BoardItem note, String text) {
-        int index = items.indexOf(note);
-        if (index >= 0 && !note.text.equals(text)) {
+    PointF documentDropPosition(float x, float y) {
+        return new PointF(worldX(x), worldY(y));
+    }
+
+    void addDocument(String title, String source, PointF position) {
+        float x = (position == null ? centerX : position.x) - BoardItem.DOCUMENT_WIDTH / 2f;
+        float y = (position == null ? centerY : position.y) - BoardItem.DOCUMENT_HEIGHT / 2f;
+        while (hasCardAt(BoardItem.Kind.MARKDOWN, x, y)) {
+            x += 28;
+            y += 28;
+        }
+        addItem(BoardItem.markdown(x, y, title, source));
+        selected = items.size() - 1;
+        onInteraction.run();
+    }
+
+    void editLabel(BoardItem item, String text) {
+        int index = items.indexOf(item);
+        if (index >= 0 && !item.text.equals(text)) {
             record(new ArrayList<>(items));
-            items.set(index, BoardItem.note(note.x, note.y, text));
+            items.set(index, item.withText(text));
             changed();
         }
+    }
+
+    private void rebuildNodes() {
+        nodes.clear();
+        for (BoardItem item : items) {
+            if (item.isNode()) nodes.put(item.id, item);
+        }
+    }
+
+    private BoardItem node(String id) {
+        return moving != null && moving.isNode() && moving.id.equals(id) ? moving : nodes.get(id);
+    }
+
+    private BoardItem resolved(BoardItem item) {
+        return item.kind == BoardItem.Kind.ARROW ? item.resolveArrow(node(item.from), node(item.to)) : item;
     }
 
     private void addItem(BoardItem item) {
@@ -177,6 +245,7 @@ final class BoardView extends View {
     }
 
     private void changed() {
+        rebuildNodes();
         invalidate();
         onEdit.run();
     }
@@ -198,11 +267,17 @@ final class BoardView extends View {
         canvas.scale(scale(), scale());
         canvas.translate(-centerX, -centerY);
         drawGrid(canvas);
+        int documentPreviews = 0;
         for (int index = 0; index < items.size(); index++) {
-            BoardItem item = index == selected && moving != null ? moving : items.get(index);
+            BoardItem item = resolved(index == selected && moving != null ? moving : items.get(index));
             item.bounds(itemBounds);
             if (RectF.intersects(itemBounds, visible)) {
-                item.draw(canvas, paint);
+                Bitmap image = null;
+                if (item.kind == BoardItem.Kind.MARKDOWN && zoom >= 0.4f && documentPreviews < 12) {
+                    image = thumbnail.apply(item);
+                    documentPreviews++;
+                }
+                item.draw(canvas, paint, image);
                 if (index == selected) {
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(1.5f / zoom);
@@ -213,7 +288,7 @@ final class BoardView extends View {
             }
         }
         if (shape != null) {
-            shape.draw(canvas, paint);
+            resolved(shape).draw(canvas, paint);
         }
         if (gesture == Gesture.DRAW && !points.isEmpty()) {
             paint.setColor(Color.BLACK);
@@ -226,6 +301,7 @@ final class BoardView extends View {
             }
         }
         canvas.restore();
+        if (minimapVisible) overview.draw(canvas, visible, items);
     }
 
     private void drawGrid(Canvas canvas) {
@@ -253,7 +329,7 @@ final class BoardView extends View {
                 }
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
-                if (gesture != Gesture.NONE && secondPointer < 0 && isFinger(event, index)) {
+                if (gesture != Gesture.NONE && gesture != Gesture.MINIMAP && secondPointer < 0 && isFinger(event, index)) {
                     int first = event.findPointerIndex(pointer);
                     if (first >= 0 && isFinger(event, first)) {
                         beginPinch(event, first, index);
@@ -301,7 +377,7 @@ final class BoardView extends View {
     }
 
     private boolean usesNativeInput(MotionEvent event, int index) {
-        return nativeStylus && event.getToolType(index) == MotionEvent.TOOL_TYPE_STYLUS
+        return !isMinimapHit(event.getX(index), event.getY(index)) && nativeStylus && event.getToolType(index) == MotionEvent.TOOL_TYPE_STYLUS
                 && (event.getButtonState() & MotionEvent.BUTTON_STYLUS_PRIMARY) == 0;
     }
 
@@ -317,7 +393,10 @@ final class BoardView extends View {
         startY = worldY(lastY);
         boolean eraser = event.getToolType(index) == MotionEvent.TOOL_TYPE_ERASER
                 || (event.getButtonState() & MotionEvent.BUTTON_STYLUS_PRIMARY) != 0;
-        if (tool == Tool.HAND || (booxDevice && isFinger(event, index) && tool != Tool.SELECT)) {
+        if (isMinimapHit(lastX, lastY)) {
+            gesture = Gesture.MINIMAP;
+            jumpOnMinimap(lastX, lastY);
+        } else if (tool == Tool.HAND || (booxDevice && isFinger(event, index) && tool != Tool.SELECT)) {
             gesture = Gesture.PAN;
         } else if (eraser || tool == Tool.ERASER) {
             gesture = Gesture.ERASE;
@@ -331,6 +410,7 @@ final class BoardView extends View {
             preview.moveTo(startX, startY);
         } else {
             gesture = Gesture.SHAPE;
+            if (tool == Tool.ARROW) arrowStart = findNode(startX, startY, 10 / zoom);
         }
         onInteraction.run();
         invalidate();
@@ -338,11 +418,20 @@ final class BoardView extends View {
 
     private int findItem(float x, float y, float radius) {
         for (int i = items.size() - 1; i >= 0; i--) {
-            if (items.get(i).hit(x, y, radius)) {
+            BoardItem item = resolved(items.get(i));
+            if (item.hit(x, y, radius) || tool == Tool.SELECT && item.containsNode(x, y, 0)) {
                 return i;
             }
         }
         return -1;
+    }
+
+    private BoardItem findNode(float x, float y, float radius) {
+        for (int i = items.size() - 1; i >= 0; i--) {
+            BoardItem item = items.get(i);
+            if (item.containsNode(x, y, radius)) return item;
+        }
+        return null;
     }
 
     private void beginPinch(MotionEvent event, int first, int second) {
@@ -369,6 +458,9 @@ final class BoardView extends View {
         float x = event.getX(index);
         float y = event.getY(index);
         switch (gesture) {
+            case MINIMAP:
+                jumpOnMinimap(x, y);
+                break;
             case PAN:
                 panAndZoom(x, y, zoom);
                 break;
@@ -401,12 +493,26 @@ final class BoardView extends View {
             case MOVE:
                 float dx = worldX(x) - startX;
                 float dy = worldY(y) - startY;
-                moving = dx == 0 && dy == 0 ? null : items.get(selected).moved(dx, dy);
+                BoardItem item = items.get(selected);
+                if (moving != null || Math.hypot(dx, dy) * zoom >= 5) {
+                    if (item.from.isEmpty() || item.to.isEmpty()) {
+                        moving = item.moved(dx, dy);
+                    }
+                }
                 break;
             default:
                 break;
         }
         invalidate();
+    }
+
+    private void jumpOnMinimap(float x, float y) {
+        PointF point = overview.worldAt(x, y);
+        if (centerX != point.x || centerY != point.y) {
+            centerX = point.x;
+            centerY = point.y;
+            viewportChanged = true;
+        }
     }
 
     private void panAndZoom(float nextX, float nextY, float nextZoom) {
@@ -436,9 +542,17 @@ final class BoardView extends View {
             shape = null;
             return;
         }
-        BoardItem.Kind kind = tool == Tool.RECTANGLE ? BoardItem.Kind.RECTANGLE
-                : tool == Tool.ELLIPSE ? BoardItem.Kind.ELLIPSE : BoardItem.Kind.LINE;
-        shape = BoardItem.shape(kind, startX, startY, dx, dy, penWidth);
+        switch (tool) {
+            case ARROW:
+                BoardItem end = findNode(startX + dx, startY + dy, 10 / zoom);
+                shape = end != null && end == arrowStart ? null
+                        : BoardItem.arrow(startX, startY, dx, dy, penWidth, arrowStart, end);
+                break;
+            case RECTANGLE: shape = BoardItem.shape(BoardItem.Kind.RECTANGLE, startX, startY, dx, dy, penWidth); break;
+            case ELLIPSE: shape = BoardItem.shape(BoardItem.Kind.ELLIPSE, startX, startY, dx, dy, penWidth); break;
+            case DIAMOND: shape = BoardItem.shape(BoardItem.Kind.DIAMOND, startX, startY, dx, dy, penWidth); break;
+            default: shape = BoardItem.shape(BoardItem.Kind.LINE, startX, startY, dx, dy, penWidth); break;
+        }
     }
 
     private void erase(float x, float y) {
@@ -447,16 +561,25 @@ final class BoardView extends View {
             if (beforeErase == null) {
                 beforeErase = new ArrayList<>(items);
             }
-            items.remove(hit);
+            removeItem(items.get(hit));
             selected = -1;
         }
     }
 
+    private void removeItem(BoardItem item) {
+        items.remove(item);
+        if (item.isNode()) {
+            items.removeIf(other -> item.id.equals(other.from) || item.id.equals(other.to));
+            nodes.remove(item.id);
+        }
+    }
+
     private void finish() {
+        BoardItem tapped = gesture == Gesture.MOVE && moving == null ? selectedItem() : null;
         if (gesture == Gesture.DRAW) {
             addItem(BoardItem.ink(points, penWidth));
         } else if (gesture == Gesture.SHAPE && shape != null) {
-            addItem(shape);
+            addItem(shape.isNode() ? shape.withIdentity() : shape);
         } else if (beforeErase != null) {
             record(beforeErase);
             changed();
@@ -469,6 +592,7 @@ final class BoardView extends View {
         }
         clearPreview(false);
         resetGesture();
+        if (tapped != null && tapped.kind == BoardItem.Kind.MARKDOWN) openDocument.accept(tapped);
     }
 
     void cancelGesture() {
@@ -486,15 +610,18 @@ final class BoardView extends View {
         if (restoreErased && beforeErase != null) {
             items.clear();
             items.addAll(beforeErase);
+            rebuildNodes();
         }
         beforeErase = null;
         shape = null;
+        arrowStart = null;
         moving = null;
         points.clear();
         preview.reset();
     }
 
     private void resetGesture() {
+        if (gesture == Gesture.MINIMAP) overview.endDrag();
         pointer = secondPointer = -1;
         viewportChanged = false;
         gesture = Gesture.NONE;
@@ -523,18 +650,25 @@ final class BoardView extends View {
 
         ArrayList<BoardItem> previous = new ArrayList<>(items);
         RectF dirty = new RectF();
-        Iterator<BoardItem> iterator = items.iterator();
-        while (iterator.hasNext()) {
-            BoardItem item = iterator.next();
+        Set<BoardItem> erased = new HashSet<>();
+        Set<String> erasedNodes = new HashSet<>();
+        for (BoardItem item : items) {
+            BoardItem geometry = resolved(item);
             for (PointF point : worldPoints) {
-                if (item.hit(point.x, point.y, 12 / zoom)) {
-                    item.bounds(itemBounds);
-                    dirty.union(itemBounds);
-                    iterator.remove();
+                if (geometry.hit(point.x, point.y, 12 / zoom)) {
+                    erased.add(item);
+                    if (item.isNode()) erasedNodes.add(item.id);
                     break;
                 }
             }
         }
+        items.removeIf(item -> {
+            if (!erased.contains(item) && !erasedNodes.contains(item.from)
+                    && !erasedNodes.contains(item.to)) return false;
+            resolved(item).bounds(itemBounds);
+            dirty.union(itemBounds);
+            return true;
+        });
         if (dirty.isEmpty()) {
             return null;
         }

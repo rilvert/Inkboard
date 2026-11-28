@@ -32,6 +32,7 @@ final class BooxPen {
     private final BoardView ink;
     private final Runnable onUnavailable;
     private final Rect limit = new Rect();
+    private final Rect exclusion = new Rect();
     private TouchHelper helper;
     private StrokeCallbacks callbacks;
     private boolean initialized;
@@ -58,14 +59,18 @@ final class BooxPen {
             stop();
             return;
         }
+        Rect outside = ink.penExclusion();
+        List<Rect> excluded = outside.isEmpty() ? Collections.emptyList() : Collections.singletonList(outside);
         try {
             if (helper == null) {
                 limit.set(bounds);
-                start(bounds);
+                exclusion.set(outside);
+                start(bounds, excluded);
             } else {
-                if (!bounds.equals(limit)) {
-                    helper.setLimitRect(bounds, Collections.emptyList());
+                if (!bounds.equals(limit) || !outside.equals(exclusion)) {
+                    helper.setLimitRect(bounds, excluded);
                     limit.set(bounds);
+                    exclusion.set(outside);
                 }
                 float width = ink.getPenWidthPx();
                 if (width != previewWidth) {
@@ -79,7 +84,7 @@ final class BooxPen {
         }
     }
 
-    private void start(Rect bounds) {
+    private void start(Rect bounds, List<Rect> excluded) {
         if (!initialized) {
             // Limit reflection access to the SDK's board detection and BOOX drawing methods.
             HiddenApiBypass.addHiddenApiExemptions(
@@ -98,7 +103,7 @@ final class BooxPen {
         }
         callbacks = new StrokeCallbacks();
         helper = TouchHelper.create(ink, TouchHelper.FEATURE_SF_TOUCH_RENDER, callbacks);
-        helper.setLimitRect(bounds, Collections.emptyList());
+        helper.setLimitRect(bounds, excluded);
         helper.setPenUpRefreshTimeMs(PEN_UP_REFRESH_MS);
         helper.enableSideBtnErase(true);
         helper.openRawDrawing();
@@ -185,6 +190,8 @@ final class BooxPen {
             boolean down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN;
             int tool = down ? event.getToolType(event.getActionIndex()) : MotionEvent.TOOL_TYPE_UNKNOWN;
             if (down) {
+                int index = event.getActionIndex();
+                if (ink.isMinimapHit(event.getX(index), event.getY(index))) return;
                 updateStylusTip(tool);
                 if (tool == MotionEvent.TOOL_TYPE_ERASER) {
                     // Android already supplies this eraser gesture, so ignore its raw copy.
@@ -239,7 +246,8 @@ final class BooxPen {
 
         private void begin(TouchPoint point, boolean erasing) {
             if (callbacks != this || androidEraser || point == null
-                    || !limit.contains((int) point.x, (int) point.y)) {
+                    || !limit.contains((int) point.x, (int) point.y)
+                    || exclusion.contains((int) point.x, (int) point.y)) {
                 return;
             }
             if (!receivedNativeInput) {
