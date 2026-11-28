@@ -86,4 +86,21 @@
     <string name="align_bottom">Align bottom edges</string>
     <string name="distribute_x">Equal horizontal gaps</string>
     <string name="distribute_y">Equal vertical gaps</string>
+    <string name="projects">Projects</string>
+    <string name="new_project">New project</string>
+    <string name="rename_project">Rename project</string>
+    <string name="project_name">Project name</string>
+    <string name="empty_projects">No projects yet</string>
+    <string name="create_project">Create</string>
+    <string name="legacy_project">My Board</string>
+    <string name="loading_projects">Loading projects…</string>
+    <string name="projects_error">Could not load the projects.</string>
+    <string name="project_change_error">Could not save the project name.</string>
+    <string name="save_project">Save project</string>
+    <string name="project_saved">Project saved</string>
+    <string name="project_saving">Saving project…</string>
+    <string name="project_name_required">Enter a project name.</string>
+    <string name="finish_import">Wait for the Markdown import to finish.</string>
+    <string name="open_project_named">Open %1$s</string>
+    <string name="rename_project_named">Rename %1$s</string>
 </resources>

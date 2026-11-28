@@ -20,6 +20,7 @@ import android.provider.OpenableColumns;
 import android.os.LocaleList;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.DragAndDropPermissions;
 import android.view.DragEvent;
 import android.view.Gravity;
@@ -47,9 +48,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.DateFormat;
 import java.util.ArrayList;
-import java.util.List;
+import java.util.Date;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -63,6 +66,7 @@ public final class MainActivity extends Activity {
     private static final String LANGUAGE = "language";
     private static final String PEN_WIDTH = "pen_width";
     private static final String MINIMAP = "minimap";
+    private static final String LAST_PROJECT = "last_project";
     private static final int IMPORT_MARKDOWN = 1;
     private static final int MAX_MARKDOWN_BYTES = 1024 * 1024;
     private static final int DARK = 0xff202020;
@@ -73,7 +77,12 @@ public final class MainActivity extends Activity {
     private final boolean booxDevice = BooxPen.isBoox();
     private FrameLayout frame;
     private BoardView board;
+    private ProjectStore projects;
+    private ProjectStore.Project project;
     private BoardStore store;
+    private String openingProject;
+    private List<Uri> pendingMarkdown;
+    private int importsInProgress;
     private BooxPen booxPen;
     private ImageButton undo, redo, editAction, openAction, minimap, connectionAction, insertAction, multiMode, selectionActions;
     private ImageView nativeIndicator;
@@ -88,6 +97,9 @@ public final class MainActivity extends Activity {
     private boolean resumed;
     private boolean nativeAvailable = true;
     private boolean saveFailed;
+    private boolean dirtyBoard;
+    private View savingOverlay;
+    private int projectRequest;
     private int penWidth;
     private int saveGeneration;
 
@@ -108,19 +120,24 @@ public final class MainActivity extends Activity {
             tool = BoardView.Tool.valueOf(state.getString("tool", BoardView.Tool.PEN.name()));
             restoreDocument = state.getString("document");
             legacyShapeClipboard = state.getString("shapeClipboard");
+            pendingMarkdown = state.getParcelableArrayList("pendingMarkdown");
         }
         Object retained = getLastNonConfigurationInstance();
         if (retained instanceof BoardClipboard) restoreClipboard = (BoardClipboard) retained;
-        store = new BoardStore(getFilesDir());
+        projects = new ProjectStore(getFilesDir());
         frame = new FrameLayout(this);
         frame.setBackgroundColor(Color.WHITE);
         setContentView(frame);
-        openBoard();
+        String requested = state != null && state.containsKey("project")
+                ? state.getString("project") : preferences().getString(LAST_PROJECT, ProjectStore.LEGACY_ID);
+        loadProjects(requested);
     }
 
     @Override
     protected void onSaveInstanceState(Bundle out) {
         out.putString("tool", tool.name());
+        out.putString("project", project != null ? project.id : openingProject);
+        if (pendingMarkdown != null) out.putParcelableArrayList("pendingMarkdown", new ArrayList<>(pendingMarkdown));
         if (openedDocument != null) out.putString("document", openedDocument.id);
         super.onSaveInstanceState(out);
     }
@@ -130,43 +147,271 @@ public final class MainActivity extends Activity {
         return board == null ? restoreClipboard : board.clipboard();
     }
 
-    private void openBoard() {
-        showLoading(false);
+    private void loadProjects(String requested) {
+        openingProject = requested;
+        int request = ++projectRequest;
+        showProjectStatus(R.string.loading_projects, null, false);
+        String legacyName = getString(R.string.legacy_project);
         STORAGE.execute(() -> {
             try {
-                BoardStore.State state = store.read();
+                projects.registerLegacy(legacyName);
+                List<ProjectStore.Project> entries = projects.list();
                 runOnUiThread(() -> {
-                    if (!isDestroyed() && !isFinishing()) {
-                        createBoard(state);
+                    if (!currentRequest(request)) return;
+                    for (ProjectStore.Project entry : entries) {
+                        if (entry.id.equals(requested)) {
+                            openBoard(entry);
+                            return;
+                        }
                     }
+                    showProjects(entries);
                 });
-            } catch (IOException | JSONException | IllegalArgumentException error) {
-                android.util.Log.e("Inkboard", "Could not load the board", error);
+            } catch (IOException | JSONException error) {
+                android.util.Log.e("Inkboard", "Could not load projects", error);
                 runOnUiThread(() -> {
-                    if (!isDestroyed() && !isFinishing()) {
-                        showLoading(true);
+                    if (currentRequest(request)) {
+                        showProjectStatus(R.string.projects_error, () -> loadProjects(requested), false);
                     }
                 });
             }
         });
     }
 
-    private void showLoading(boolean failed) {
+    private boolean currentRequest(int request) {
+        return request == projectRequest && !isDestroyed() && !isFinishing();
+    }
+
+    private void showProjectStatus(int text, Runnable retry, boolean backToProjects) {
         frame.removeAllViews();
         LinearLayout panel = new LinearLayout(this);
         panel.setGravity(Gravity.CENTER);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.addView(label(getString(failed ? R.string.load_error : R.string.loading), 16));
-        if (failed) {
-            panel.addView(action(getString(R.string.retry), R.string.retry, this::openBoard));
-        }
-        View language = icon(R.drawable.ic_language, R.string.language, this::chooseLanguage);
+        panel.addView(label(getString(text), 16));
+        if (retry != null) panel.addView(action(getString(R.string.retry), R.string.retry, retry));
         frame.addView(panel, new FrameLayout.LayoutParams(-1, -1));
-        frame.addView(language, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.END));
+        if (backToProjects) {
+            frame.addView(icon(R.drawable.ic_back, R.string.projects, this::returnToProjectList),
+                    new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.START));
+        }
+        frame.addView(icon(R.drawable.ic_language, R.string.language, this::chooseLanguage),
+                new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.END));
+    }
+
+    private void showProjects(List<ProjectStore.Project> entries) {
+        openingProject = null;
+        restoreDocument = null;
+        pendingMarkdown = null;
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout header = row(12);
+        TextView title = label(getString(R.string.projects), 20);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0, dp(56), 1));
+        header.addView(icon(R.drawable.ic_plus, R.string.new_project, () -> editProjectName(null)));
+        header.addView(icon(R.drawable.ic_language, R.string.language, this::chooseLanguage));
+        root.addView(header);
+        root.addView(separator());
+
+        if (entries.isEmpty()) {
+            LinearLayout empty = new LinearLayout(this);
+            empty.setOrientation(LinearLayout.VERTICAL);
+            empty.setGravity(Gravity.CENTER);
+            empty.addView(label(getString(R.string.empty_projects), 16));
+            empty.addView(action(getString(R.string.new_project), R.string.new_project, () -> editProjectName(null)));
+            root.addView(empty, new LinearLayout.LayoutParams(-1, 0, 1));
+        } else {
+            ScrollView scroll = new ScrollView(this);
+            LinearLayout list = new LinearLayout(this);
+            list.setOrientation(LinearLayout.VERTICAL);
+            DateFormat date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT,
+                    getResources().getConfiguration().getLocales().get(0));
+            for (ProjectStore.Project entry : entries) {
+                LinearLayout item = row(12);
+                LinearLayout details = new LinearLayout(this);
+                details.setOrientation(LinearLayout.VERTICAL);
+                details.setGravity(Gravity.CENTER_VERTICAL);
+                details.setPadding(dp(8), dp(8), dp(8), dp(8));
+                TextView name = label(entry.name, 17);
+                name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                name.setMaxLines(2);
+                name.setEllipsize(TextUtils.TruncateAt.END);
+                details.addView(name);
+                String modified = date.format(new Date(entry.modified));
+                details.addView(label(modified, 13));
+                configureAction(details, R.string.projects, () -> openBoard(entry));
+                details.setContentDescription(getString(R.string.open_project_named, entry.name) + "\n" + modified);
+                details.setTooltipText(getString(R.string.open_project_named, entry.name));
+                item.addView(details, new LinearLayout.LayoutParams(0, -2, 1));
+                ImageButton rename = icon(R.drawable.ic_edit_note, R.string.rename_project, () -> editProjectName(entry));
+                rename.setContentDescription(getString(R.string.rename_project_named, entry.name));
+                item.addView(rename);
+                ImageButton open = icon(R.drawable.ic_open_project, R.string.projects, () -> openBoard(entry));
+                open.setContentDescription(getString(R.string.open_project_named, entry.name));
+                open.setTooltipText(getString(R.string.open_project_named, entry.name));
+                item.addView(open);
+                list.addView(item);
+                list.addView(separator());
+            }
+            scroll.addView(list);
+            root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        }
+        frame.removeAllViews();
+        frame.addView(root, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void editProjectName(ProjectStore.Project entry) {
+        EditText input = new EditText(this);
+        input.setHint(R.string.project_name);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        input.setSingleLine(true);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(80)});
+        input.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        if (entry != null) {
+            input.setText(entry.name);
+            input.selectAll();
+        }
+        FrameLayout panel = new FrameLayout(this);
+        panel.setPadding(dp(22), 0, dp(22), 0);
+        panel.addView(input, new FrameLayout.LayoutParams(-1, -2));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(entry == null ? R.string.new_project : R.string.rename_project)
+                .setView(panel)
+                .setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(entry == null ? R.string.create_project : R.string.save, null)
+                .create();
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        input.requestFocus();
+        dialog.show();
+        Runnable submit = () -> {
+            String name = input.getText().toString().trim();
+            if (name.isEmpty()) {
+                input.setError(getString(R.string.project_name_required));
+                return;
+            }
+            dialog.dismiss();
+            saveProjectName(entry, name);
+        };
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> submit.run());
+        input.setOnEditorActionListener((view, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_DONE) return false;
+            submit.run();
+            return true;
+        });
+    }
+
+    private void saveProjectName(ProjectStore.Project entry, String name) {
+        int request = ++projectRequest;
+        showProjectStatus(R.string.project_saving, null, false);
+        STORAGE.execute(() -> {
+            try {
+                if (entry == null) {
+                    ProjectStore.Project created = projects.create(name);
+                    runOnUiThread(() -> {
+                        if (currentRequest(request)) openBoard(created);
+                    });
+                } else {
+                    projects.rename(entry, name);
+                    runOnUiThread(() -> {
+                        if (currentRequest(request)) loadProjects(null);
+                    });
+                }
+            } catch (IOException | JSONException error) {
+                android.util.Log.e("Inkboard", "Could not save a project name", error);
+                runOnUiThread(() -> {
+                    if (!currentRequest(request)) return;
+                    Toast.makeText(this, R.string.project_change_error, Toast.LENGTH_LONG).show();
+                    loadProjects(null);
+                });
+            }
+        });
+    }
+
+    private void openBoard(ProjectStore.Project entry) {
+        openingProject = entry.id;
+        int request = ++projectRequest;
+        showProjectStatus(R.string.loading, null, true);
+        BoardStore destination = projects.board(entry);
+        STORAGE.execute(() -> {
+            try {
+                BoardStore.State state = destination.read();
+                runOnUiThread(() -> {
+                    if (!currentRequest(request)) return;
+                    project = entry;
+                    store = destination;
+                    openingProject = null;
+                    preferences().edit().putString(LAST_PROJECT, entry.id).apply();
+                    createBoard(state);
+                    if (pendingMarkdown != null) {
+                        List<Uri> files = pendingMarkdown;
+                        pendingMarkdown = null;
+                        importMarkdown(files, null, null);
+                    }
+                });
+            } catch (IOException | JSONException | IllegalArgumentException error) {
+                android.util.Log.e("Inkboard", "Could not load the board", error);
+                runOnUiThread(() -> {
+                    if (currentRequest(request)) {
+                        showProjectStatus(R.string.load_error, () -> openBoard(entry), true);
+                    }
+                });
+            }
+        });
+    }
+
+    private void returnToProjectList() {
+        if (savingOverlay != null) return;
+        if (importsInProgress != 0) {
+            Toast.makeText(this, R.string.finish_import, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (board == null) {
+            closeBoard();
+            return;
+        }
+        board.cancelGesture();
+        if (!dirtyBoard) {
+            closeBoard();
+            return;
+        }
+        TextView overlay = label(getString(R.string.project_saving), 16);
+        overlay.setGravity(Gravity.CENTER);
+        overlay.setBackgroundColor(0xeaffffff);
+        overlay.setClickable(true);
+        overlay.setFocusableInTouchMode(true);
+        savingOverlay = overlay;
+        frame.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
+        overlay.requestFocus();
+        syncPen();
+        queueSave(false, saved -> {
+            frame.removeView(savingOverlay);
+            savingOverlay = null;
+            if (saved) closeBoard();
+            else syncPen();
+        });
+    }
+
+    private void closeBoard() {
+        if (booxPen != null) booxPen.stop();
+        booxPen = null;
+        if (thumbnails != null) thumbnails.close();
+        thumbnails = null;
+        if (board != null) restoreClipboard = board.clipboard();
+        board = null;
+        project = null;
+        pendingMarkdown = null;
+        store = null;
+        saveFailed = false;
+        dirtyBoard = false;
+        tools.clear();
+        undo = null;
+        preferences().edit().putString(LAST_PROJECT, "").apply();
+        loadProjects(null);
     }
 
     private void createBoard(BoardStore.State state) {
-        thumbnails = new MarkdownThumbnails(frame, () -> board.invalidate());
+        thumbnails = new MarkdownThumbnails(frame, () -> {
+            if (board != null) board.invalidate();
+        });
         board = new BoardView(this, state, booxDevice, this::boardChanged, this::updateInteraction,
                 this::openDocument, thumbnails::get, this::editShapeAt, this::showShapeActions);
         if (restoreClipboard != null) {
@@ -218,15 +463,19 @@ public final class MainActivity extends Activity {
     }
 
     private View header() {
-        LinearLayout bar = row(12);
-        TextView title = label(getString(R.string.app_name), 20);
+        LinearLayout bar = row(4);
+        bar.addView(icon(R.drawable.ic_projects, R.string.projects, this::returnToProjectList));
+        TextView title = label(project.name, 18);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setTooltipText(project.name);
         bar.addView(title, new LinearLayout.LayoutParams(0, dp(54), 1));
         if (booxDevice) {
             nativeIndicator = new ImageView(this);
             nativeIndicator.setImageResource(R.drawable.ic_native);
             nativeIndicator.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-            bar.addView(nativeIndicator, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            bar.addView(nativeIndicator, new LinearLayout.LayoutParams(dp(36), dp(48)));
         }
         undo = icon(R.drawable.ic_undo, R.string.undo, board::undo);
         redo = icon(R.drawable.ic_redo, R.string.redo, board::redo);
@@ -235,7 +484,7 @@ public final class MainActivity extends Activity {
         selectionActions = icon(R.drawable.ic_selection_actions, R.string.selection_actions, this::showSelectionActions);
         bar.addView(selectionActions);
         bar.addView(icon(R.drawable.ic_import, R.string.import_markdown, this::pickMarkdown));
-        bar.addView(icon(R.drawable.ic_language, R.string.language, this::chooseLanguage));
+        bar.addView(icon(R.drawable.ic_save, R.string.save_project, () -> queueSave(true, null)));
         return bar;
     }
 
@@ -456,7 +705,7 @@ public final class MainActivity extends Activity {
         status.setVisibility(saveFailed ? View.VISIBLE : View.GONE);
         if (nativeIndicator != null) {
             boolean nativePen = nativeAvailable && tool == BoardView.Tool.PEN;
-            nativeIndicator.setVisibility(tool == BoardView.Tool.PEN ? View.VISIBLE : View.INVISIBLE);
+            nativeIndicator.setVisibility(tool == BoardView.Tool.PEN ? View.VISIBLE : View.GONE);
             nativeIndicator.setColorFilter(nativePen ? DARK : 0xff8a8a8a);
             String description = getString(nativePen ? R.string.native_on : R.string.native_off);
             nativeIndicator.setContentDescription(description);
@@ -589,23 +838,35 @@ public final class MainActivity extends Activity {
     }
 
     private void boardChanged() {
-        queueSave();
+        dirtyBoard = true;
+        queueSave(false, null);
         updateInteraction();
     }
 
-    private void queueSave() {
-        BoardStore.State state = board.snapshot();
+    private void queueSave(boolean manual, Consumer<Boolean> completion) {
+        BoardView target = board;
+        BoardStore destination = store;
+        BoardStore.State state = target.snapshot();
         int generation = ++saveGeneration;
         STORAGE.execute(() -> {
-            boolean saved = store.write(state);
+            boolean saved = destination.write(state);
             runOnUiThread(() -> {
-                if (!isDestroyed() && generation == saveGeneration && saveFailed != !saved) {
-                    saveFailed = !saved;
-                    updateControls();
-                    if (!saved) {
-                        Toast.makeText(this, R.string.save_error, Toast.LENGTH_LONG).show();
+                if (isDestroyed() || isFinishing() || board != target) return;
+                if (generation == saveGeneration) {
+                    dirtyBoard = !saved;
+                    if (saveFailed != !saved) {
+                        saveFailed = !saved;
+                        updateControls();
+                        if (!saved && !manual && completion == null) {
+                            Toast.makeText(this, R.string.save_error, Toast.LENGTH_LONG).show();
+                        }
                     }
                 }
+                if (manual || (completion != null && !saved)) {
+                    Toast.makeText(this, saved ? R.string.project_saved : R.string.save_error,
+                            saved ? Toast.LENGTH_SHORT : Toast.LENGTH_LONG).show();
+                }
+                if (completion != null) completion.accept(saved && generation == saveGeneration);
             });
         });
     }
@@ -619,7 +880,8 @@ public final class MainActivity extends Activity {
         if (booxPen == null) {
             return;
         }
-        if (resumed && documentScreen == null && hasWindowFocus() && nativeAvailable && board.wantsNativePen()) {
+        if (resumed && savingOverlay == null && documentScreen == null && hasWindowFocus()
+                && nativeAvailable && board.wantsNativePen()) {
             booxPen.sync();
         } else if (booxPen.isActive()) {
             booxPen.stop();
@@ -650,8 +912,8 @@ public final class MainActivity extends Activity {
         }
         if (board != null) {
             board.cancelGesture();
-            if (saveFailed) {
-                queueSave();
+            if (saveFailed && savingOverlay == null) {
+                queueSave(false, null);
             }
         }
         super.onPause();
@@ -1035,11 +1297,14 @@ public final class MainActivity extends Activity {
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request == IMPORT_MARKDOWN && result == RESULT_OK && data != null) {
-            importMarkdown(uris(data.getClipData(), data.getData()), null, null);
+            List<Uri> files = uris(data.getClipData(), data.getData());
+            if (board != null) importMarkdown(files, null, null);
+            else pendingMarkdown = files;
         }
     }
 
     private boolean receiveDrop(DragEvent event) {
+        if (board == null || savingOverlay != null) return false;
         if (event.getAction() == DragEvent.ACTION_DRAG_STARTED) {
             return event.getClipDescription() != null
                     && (event.getClipDescription().hasMimeType("text/*")
@@ -1067,6 +1332,8 @@ public final class MainActivity extends Activity {
     }
 
     private void importMarkdown(List<Uri> files, DragAndDropPermissions permissions, PointF position) {
+        BoardView target = board;
+        importsInProgress++;
         STORAGE.execute(() -> {
             try {
                 for (Uri uri : files) {
@@ -1079,7 +1346,7 @@ public final class MainActivity extends Activity {
                         }
                         String content = readMarkdown(uri);
                         runOnUiThread(() -> {
-                            if (isDestroyed() || board == null) return;
+                            if (isDestroyed() || board != target) return;
                             chooseTool(BoardView.Tool.SELECT);
                             board.addDocument(name, content, position);
                         });
@@ -1090,7 +1357,10 @@ public final class MainActivity extends Activity {
                     }
                 }
             } finally {
-                if (permissions != null) permissions.release();
+                runOnUiThread(() -> {
+                    importsInProgress--;
+                    if (permissions != null) permissions.release();
+                });
             }
         });
     }
@@ -1176,6 +1446,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (documentScreen != null) closeDocument();
+        else if (board != null || openingProject != null) returnToProjectList();
         else super.onBackPressed();
     }
 

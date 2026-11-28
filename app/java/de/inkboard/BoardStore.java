@@ -16,6 +16,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 final class BoardStore {
+    static final String FILE_NAME = "board.json";
+
     static final class State {
         final List<BoardItem> items;
         final float centerX, centerY, zoom;
@@ -31,7 +33,7 @@ final class BoardStore {
     private final AtomicFile file;
 
     BoardStore(File directory) {
-        file = new AtomicFile(new File(directory, "board.json"));
+        file = new AtomicFile(new File(directory, FILE_NAME));
     }
 
     State read() throws IOException, JSONException {

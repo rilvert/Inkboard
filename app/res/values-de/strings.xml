@@ -86,4 +86,21 @@
     <string name="align_bottom">Unten ausrichten</string>
     <string name="distribute_x">Horizontal gleichmäßig verteilen</string>
     <string name="distribute_y">Vertikal gleichmäßig verteilen</string>
+    <string name="projects">Projekte</string>
+    <string name="new_project">Neues Projekt</string>
+    <string name="rename_project">Projekt umbenennen</string>
+    <string name="project_name">Projektname</string>
+    <string name="empty_projects">Noch keine Projekte</string>
+    <string name="create_project">Erstellen</string>
+    <string name="legacy_project">Mein Board</string>
+    <string name="loading_projects">Projekte werden geladen …</string>
+    <string name="projects_error">Die Projekte konnten nicht geladen werden.</string>
+    <string name="project_change_error">Der Projektname konnte nicht gespeichert werden.</string>
+    <string name="save_project">Projekt speichern</string>
+    <string name="project_saved">Projekt gespeichert</string>
+    <string name="project_saving">Projekt wird gespeichert …</string>
+    <string name="project_name_required">Gib einen Projektnamen ein.</string>
+    <string name="finish_import">Warte, bis der Markdown-Import abgeschlossen ist.</string>
+    <string name="open_project_named">%1$s öffnen</string>
+    <string name="rename_project_named">%1$s umbenennen</string>
 </resources>
