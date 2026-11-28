@@ -25,13 +25,17 @@ import android.view.DragEvent;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.ArrayAdapter;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -65,7 +69,7 @@ public final class MainActivity extends Activity {
     private BoardView board;
     private BoardStore store;
     private BooxPen booxPen;
-    private ImageButton undo, redo, editAction, openAction, minimap;
+    private ImageButton undo, redo, editAction, openAction, minimap, connectionAction, insertAction;
     private ImageView nativeIndicator;
     private TextView zoom, width, status;
     private BoardView.Tool tool = BoardView.Tool.PEN;
@@ -226,7 +230,8 @@ public final class MainActivity extends Activity {
         bar.addView(icon(R.drawable.ic_note, R.string.add_note, () -> showNote(null)));
         editAction = icon(R.drawable.ic_edit_note, R.string.edit_label, () -> {
             BoardItem item = board.selectedItem();
-            if (item != null && item.canLabel()) showNote(item);
+            if (item != null && item.connector != null) chooseConnectionLabel(item);
+            else if (item != null && item.canLabel()) showNote(item);
         });
         bar.addView(editAction);
         openAction = icon(R.drawable.ic_preview, R.string.open_markdown, () -> {
@@ -260,7 +265,7 @@ public final class MainActivity extends Activity {
         bar.addView(icon(R.drawable.ic_minus, R.string.zoom_out, () -> board.zoomBy(1 / 1.25f)));
         zoom = label("", 14);
         zoom.setGravity(Gravity.CENTER);
-        zoom.setMinWidth(dp(58));
+        zoom.setMinWidth(dp(53));
         bar.addView(zoom);
         bar.addView(icon(R.drawable.ic_plus, R.string.zoom_in, () -> board.zoomBy(1.25f)));
         bar.addView(icon(R.drawable.ic_fit, R.string.fit, board::fit));
@@ -277,6 +282,16 @@ public final class MainActivity extends Activity {
         width.setCompoundDrawablePadding(dp(7));
         width.setBackground(background(false, true));
         bar.addView(width);
+        connectionAction = icon(R.drawable.ic_connection_settings, R.string.connection_style, () -> {
+            BoardItem item = board.selectedItem();
+            if (item != null && item.connector != null) showConnectionStyle(item);
+        });
+        insertAction = icon(R.drawable.ic_insert_step, R.string.insert_step, () -> {
+            BoardItem item = board.selectedItem();
+            if (board.canInsertStep(item)) chooseInsertStep(item);
+        });
+        bar.addView(connectionAction);
+        bar.addView(insertAction);
         footer.addView(bar);
         status = label(getString(R.string.save_error), 13);
         status.setPadding(dp(14), dp(8), dp(14), dp(8));
@@ -393,9 +408,13 @@ public final class MainActivity extends Activity {
         width.setContentDescription(getString(R.string.width_value, penWidth));
         width.setTooltipText(getString(R.string.width_value, penWidth));
         BoardItem selected = board.selectedItem();
+        boolean connectionSelected = selected != null && selected.connector != null;
+        width.setVisibility(connectionSelected ? View.GONE : View.VISIBLE);
+        connectionAction.setVisibility(connectionSelected ? View.VISIBLE : View.GONE);
+        insertAction.setVisibility(board.canInsertStep(selected) ? View.VISIBLE : View.GONE);
         enable(editAction, selected != null && selected.canLabel());
-        setActionTitle(editAction, selected != null && selected.kind == BoardItem.Kind.NOTE
-                ? R.string.edit_note : R.string.edit_label);
+        setActionTitle(editAction, connectionSelected ? R.string.connection_labels
+                : selected != null && selected.kind == BoardItem.Kind.NOTE ? R.string.edit_note : R.string.edit_label);
         openAction.setVisibility(selected != null && selected.kind == BoardItem.Kind.MARKDOWN
                 ? View.VISIBLE : View.GONE);
         status.setVisibility(saveFailed ? View.VISIBLE : View.GONE);
@@ -537,6 +556,154 @@ public final class MainActivity extends Activity {
                     updateInteraction();
                 })
                 .show();
+    }
+
+    private void showConnectionStyle(BoardItem item) {
+        Connector original = item.connector;
+        Connector.Route[] routes = Connector.Route.values();
+        int[] routeLabels = {R.string.route_straight, R.string.route_elbow, R.string.route_curved};
+        int[] routeIcons = {R.drawable.ic_line, R.drawable.ic_elbow, R.drawable.ic_curve};
+        Connector.Route[] route = {original.route};
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(20), dp(6), dp(20), 0);
+        LinearLayout row = row(0);
+        ImageButton[] styles = new ImageButton[routes.length];
+        for (int i = 0; i < routes.length; i++) {
+            Connector.Route choice = routes[i];
+            styles[i] = icon(routeIcons[i], routeLabels[i], () -> {
+                route[0] = choice;
+                for (int j = 0; j < routes.length; j++) setIconSelected(styles[j], route[0] == routes[j]);
+            });
+            setIconSelected(styles[i], route[0] == choice);
+            row.addView(styles[i]);
+        }
+        panel.addView(row);
+        Spinner start = headSelector(panel, R.string.start_head, original.fromHead);
+        Spinner end = headSelector(panel, R.string.end_head, original.toHead);
+        CheckBox dashed = new CheckBox(this);
+        dashed.setText(R.string.dashed);
+        dashed.setChecked(original.dashed);
+        panel.addView(dashed);
+        CheckBox jumps = new CheckBox(this);
+        jumps.setText(R.string.line_jumps);
+        jumps.setChecked(original.jumps);
+        panel.addView(jumps);
+        SeekBar thickness = new SeekBar(this);
+        thickness.setMin(1);
+        thickness.setMax(12);
+        thickness.setProgress(Math.round(item.width));
+        thickness.setContentDescription(getString(R.string.width));
+        panel.addView(label(getString(R.string.width), 14));
+        panel.addView(thickness);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel);
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.connection_style)
+                .setView(scroll)
+                .setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.save, (alert, which) -> {
+                    Connector style = original.withStyle(route[0],
+                            Connector.Head.values()[start.getSelectedItemPosition()],
+                            Connector.Head.values()[end.getSelectedItemPosition()], dashed.isChecked())
+                            .withJumps(jumps.isChecked());
+                    board.updateConnection(item, style, thickness.getProgress());
+                });
+        if (original.hasBend) {
+            dialog.setNeutralButton(R.string.reset_path, (alert, which) ->
+                    board.updateConnection(item, original.withBend(null), item.width));
+        }
+        dialog.show();
+    }
+
+    private Spinner headSelector(LinearLayout panel, int title, Connector.Head selected) {
+        LinearLayout row = row(0);
+        row.addView(label(getString(title), 14), new LinearLayout.LayoutParams(0, dp(44), 1));
+        Spinner spinner = new Spinner(this);
+        spinner.setContentDescription(getString(title));
+        String[] entries = {getString(R.string.no_head), getString(R.string.open_head), getString(R.string.filled_head)};
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, entries);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spinner.setAdapter(adapter);
+        spinner.setSelection(selected.ordinal());
+        row.addView(spinner);
+        panel.addView(row);
+        return spinner;
+    }
+
+    private void chooseInsertStep(BoardItem item) {
+        BoardItem.Kind[] kinds = {BoardItem.Kind.RECTANGLE, BoardItem.Kind.DIAMOND, BoardItem.Kind.ELLIPSE};
+        String[] options = {getString(R.string.rectangle), getString(R.string.diamond), getString(R.string.ellipse)};
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.insert_step)
+                .setItems(options, (dialog, index) -> board.insertStep(item, kinds[index]))
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void chooseConnectionLabel(BoardItem item) {
+        List<Connector.Label> labels = item.connector.labels;
+        if (labels.isEmpty()) {
+            showConnectionLabel(item, 0);
+            return;
+        }
+        String[] options = new String[labels.size() + 1];
+        for (int i = 0; i < labels.size(); i++) options[i] = labels.get(i).text;
+        options[labels.size()] = getString(R.string.add_label);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.connection_labels)
+                .setItems(options, (dialog, index) -> showConnectionLabel(item, index))
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void showConnectionLabel(BoardItem item, int index) {
+        boolean existing = index < item.connector.labels.size();
+        EditText input = new EditText(this);
+        input.setHint(R.string.label_hint);
+        input.setSingleLine();
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(80)});
+        if (existing) {
+            input.setText(item.connector.labels.get(index).text);
+            input.setSelection(input.length());
+        }
+        LinearLayout panel = row(18);
+        panel.addView(input, new LinearLayout.LayoutParams(-1, -2));
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                .setTitle(existing ? R.string.edit_label : R.string.add_label)
+                .setView(panel)
+                .setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.save, (alert, which) -> {
+                    String text = input.getText().toString().trim();
+                    if (text.isEmpty()) return;
+                    float at = existing ? item.connector.labels.get(index).position : unoccupiedLabelPosition(item);
+                    board.updateConnection(item, item.connector.withLabel(index, text, at), item.width);
+                });
+        if (existing) {
+            dialog.setNeutralButton(R.string.delete_label, (alert, which) ->
+                    board.updateConnection(item, item.connector.withLabel(index, "", 0), item.width));
+        }
+        AlertDialog editor = dialog.create();
+        input.requestFocus();
+        editor.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        editor.show();
+    }
+
+    private static float unoccupiedLabelPosition(BoardItem item) {
+        if (item.connector.labels.isEmpty()) return 0.5f;
+        float best = 0.5f;
+        float greatest = -1;
+        for (float position : new float[]{0.25f, 0.75f, 0.5f, 0.1f, 0.9f, 0.35f, 0.65f}) {
+            float distance = 1;
+            for (Connector.Label label : item.connector.labels) {
+                distance = Math.min(distance, Math.abs(position - label.position));
+            }
+            if (distance > greatest) {
+                greatest = distance;
+                best = position;
+            }
+        }
+        return best;
     }
 
     private void showNote(BoardItem existing) {

@@ -78,11 +78,13 @@ final class BoardOverview {
         paint.setColor(0xffd2d2d2);
         for (BoardItem item : items) {
             BoardItem geometry = resolve.apply(item);
-            if (item.kind == BoardItem.Kind.ARROW || item.kind == BoardItem.Kind.LINE) {
+            if (geometry.connectorPath != null) {
                 paint.setStrokeWidth(Math.max(1, density));
-                canvas.drawLine(offsetX + geometry.x * scale, offsetY + geometry.y * scale,
-                        offsetX + (geometry.x + geometry.endX) * scale,
-                        offsetY + (geometry.y + geometry.endY) * scale, paint);
+                ConnectorPath route = geometry.connectorPath;
+                for (int i = 1; i < route.size(); i++) {
+                    canvas.drawLine(offsetX + route.x(i - 1) * scale, offsetY + route.y(i - 1) * scale,
+                            offsetX + route.x(i) * scale, offsetY + route.y(i) * scale, paint);
+                }
             } else {
                 geometry.bounds(itemBounds);
                 map(itemBounds);

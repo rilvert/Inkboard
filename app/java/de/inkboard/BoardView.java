@@ -4,18 +4,24 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PointF;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -24,11 +30,13 @@ import java.util.List;
 
 final class BoardView extends View {
     enum Tool { SELECT, HAND, PEN, RECTANGLE, ELLIPSE, LINE, ERASER, DIAMOND, ARROW }
-    private enum Gesture { NONE, PAN, PINCH, DRAW, SHAPE, ERASE, MOVE, MINIMAP }
+    private enum Gesture { NONE, PAN, PINCH, DRAW, SHAPE, ERASE, MOVE, MINIMAP, CONNECT, ENDPOINT, BEND, LABEL }
 
     private static final float MIN_ZOOM = 0.15f;
     private static final float MAX_ZOOM = 8f;
     private static final int HISTORY_LIMIT = 40;
+    private static final Connector.Port[] SIDES = {Connector.Port.TOP, Connector.Port.RIGHT,
+            Connector.Port.BOTTOM, Connector.Port.LEFT};
 
     private final float density;
     private final boolean booxDevice;
@@ -38,6 +46,8 @@ final class BoardView extends View {
     private final Function<BoardItem, Bitmap> thumbnail;
     private final BoardOverview overview;
     private final Map<String, BoardItem> nodes = new HashMap<>();
+    private final Map<BoardItem, BoardItem> connections = new IdentityHashMap<>();
+    private final Map<BoardItem, List<ConnectorPath.Jump>> jumps = new IdentityHashMap<>();
     private final ArrayList<BoardItem> items;
     private final ArrayDeque<ArrayList<BoardItem>> undo = new ArrayDeque<>();
     private final ArrayDeque<ArrayList<BoardItem>> redo = new ArrayDeque<>();
@@ -56,7 +66,15 @@ final class BoardView extends View {
     private boolean nativeStylus;
     private boolean minimapVisible;
     private boolean viewportChanged;
-    private BoardItem shape, moving, arrowStart;
+    private BoardItem shape, moving, arrowStart, snapTarget;
+    private Connector.Port startPort = Connector.Port.AUTO;
+    private Connector.Port hoverPort = Connector.Port.AUTO;
+    private BoardItem hoverStep, hoverLink;
+    private DashPathEffect hoverStroke;
+    private boolean startEndpoint;
+    private int draggedLabel = -1;
+    private BoardItem lastBendTap;
+    private long lastBendTapTime;
     private ArrayList<BoardItem> beforeErase;
 
     BoardView(Context context, BoardStore.State state, boolean booxDevice,
@@ -82,6 +100,7 @@ final class BoardView extends View {
 
     void setTool(Tool next) {
         cancelGesture();
+        clearPortPreview();
         tool = next;
         if (tool != Tool.SELECT) {
             selected = -1;
@@ -225,17 +244,79 @@ final class BoardView extends View {
 
     private void rebuildNodes() {
         nodes.clear();
+        connections.clear();
+        jumps.clear();
         for (BoardItem item : items) {
-            if (item.isNode()) nodes.put(item.id, item);
+            if (item.canConnect()) nodes.put(item.id, item);
         }
     }
 
     private BoardItem node(String id) {
-        return moving != null && moving.isNode() && moving.id.equals(id) ? moving : nodes.get(id);
+        return moving != null && moving.canConnect() && moving.id.equals(id) ? moving : nodes.get(id);
     }
 
     private BoardItem resolved(BoardItem item) {
-        return item.kind == BoardItem.Kind.ARROW ? item.resolveArrow(node(item.from), node(item.to)) : item;
+        if (item.connector == null || item.from.isEmpty() && item.to.isEmpty()) return item;
+        BoardItem first = node(item.from);
+        BoardItem last = node(item.to);
+        if (item == shape || item == moving || moving != null && (first == moving || last == moving)) {
+            return item.resolveArrow(first, last);
+        }
+        BoardItem cached = connections.get(item);
+        if (cached == null) {
+            cached = item.resolveArrow(first, last);
+            connections.put(item, cached);
+        }
+        return cached;
+    }
+
+    void updateConnection(BoardItem old, Connector style, float thickness) {
+        int index = items.indexOf(old);
+        if (index < 0) return;
+        record(new ArrayList<>(items));
+        items.set(index, old.withConnector(style, thickness));
+        changed();
+    }
+
+    boolean canInsertStep(BoardItem item) {
+        if (item == null || item.connector == null || item.from.isEmpty() || item.to.isEmpty()) return false;
+        ConnectorPath route = resolved(item).connectorPath;
+        PointF midpoint = route.point(0.5f);
+        if (near(midpoint, route.point(0), 63) || near(midpoint, route.point(1), 63)) return false;
+        RectF space = new RectF(midpoint.x - 54, midpoint.y - 31, midpoint.x + 54, midpoint.y + 31);
+        RectF other = new RectF();
+        BoardItem first = node(item.from), last = node(item.to);
+        if (first == null || last == null) return false;
+        first.bounds(other);
+        if (RectF.intersects(space, other)) return false;
+        last.bounds(other);
+        return !RectF.intersects(space, other);
+    }
+
+    void insertStep(BoardItem item, BoardItem.Kind kind) {
+        int index = items.indexOf(item);
+        if (index < 0 || !canInsertStep(item)) return;
+        ConnectorPath route = resolved(item).connectorPath;
+        PointF midpoint = route.point(0.5f);
+        BoardItem step = BoardItem.shape(kind, midpoint.x - 50, midpoint.y - 27, 100, 54, 2).withIdentity();
+        Connector style = item.connector.withBend(null);
+        List<Connector.Label> before = new ArrayList<>();
+        List<Connector.Label> after = new ArrayList<>();
+        for (Connector.Label label : style.labels) {
+            if (label.position <= 0.5f) before.add(new Connector.Label(label.text, label.position * 1.6f));
+            else after.add(new Connector.Label(label.text, 0.2f + (label.position - 0.5f) * 1.6f));
+        }
+        BoardItem first = BoardItem.connection(route.point(0), midpoint, item.width, node(item.from), step,
+                style.withPorts(style.fromPort, Connector.Port.AUTO).withLabels(before));
+        BoardItem last = BoardItem.connection(midpoint, route.point(1), item.width, step, node(item.to),
+                style.withPorts(Connector.Port.AUTO, style.toPort)
+                        .withStyle(style.route, Connector.Head.NONE, style.toHead, style.dashed).withLabels(after));
+        record(new ArrayList<>(items));
+        items.set(index, first);
+        items.add(index + 1, last);
+        items.add(step);
+        selected = items.size() - 1;
+        changed();
     }
 
     private void addItem(BoardItem item) {
@@ -245,6 +326,7 @@ final class BoardView extends View {
     }
 
     private void changed() {
+        clearPortPreview();
         rebuildNodes();
         invalidate();
         onEdit.run();
@@ -277,8 +359,8 @@ final class BoardView extends View {
                     image = thumbnail.apply(item);
                     documentPreviews++;
                 }
-                item.draw(canvas, paint, image);
-                if (index == selected) {
+                item.draw(canvas, paint, image, connectionJumps(index, item));
+                if (index == selected && item.connector == null) {
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(1.5f / zoom);
                     paint.setColor(0xff606060);
@@ -290,6 +372,26 @@ final class BoardView extends View {
         if (shape != null) {
             resolved(shape).draw(canvas, paint);
         }
+        if (hoverLink != null) {
+            hoverLink.draw(canvas, paint);
+            if (hoverStep != null) {
+                if (hoverStroke == null) hoverStroke = new DashPathEffect(new float[]{7, 5}, 0);
+                paint.setPathEffect(hoverStroke);
+                hoverStep.draw(canvas, paint);
+                paint.setPathEffect(null);
+            }
+        }
+        if (snapTarget != null) {
+            snapTarget.bounds(itemBounds);
+            itemBounds.inset(-4 / zoom, -4 / zoom);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(2 / zoom);
+            paint.setColor(Color.BLACK);
+            canvas.drawRect(itemBounds, paint);
+            for (Connector.Port port : SIDES) drawHandle(canvas, portHandle(snapTarget, port), false);
+        }
+        BoardItem chosen = selectedItem();
+        if (tool == Tool.SELECT && chosen != null) drawHandles(canvas, resolved(moving == null ? chosen : moving));
         if (gesture == Gesture.DRAW && !points.isEmpty()) {
             paint.setColor(Color.BLACK);
             paint.setStyle(Paint.Style.STROKE);
@@ -302,6 +404,66 @@ final class BoardView extends View {
         }
         canvas.restore();
         if (minimapVisible) overview.draw(canvas, visible, items);
+    }
+
+    private List<ConnectorPath.Jump> connectionJumps(int index, BoardItem rendered) {
+        if (!usesJumps(rendered)) return Collections.emptyList();
+        if (moving == null && jumps.containsKey(rendered)) return jumps.get(rendered);
+        List<ConnectorPath.Jump> crossings = new ArrayList<>();
+        float radius = Math.max(6, rendered.width + 3);
+        for (int other = 0; other < items.size(); other++) {
+            BoardItem item = resolved(other == selected && moving != null ? moving : items.get(other));
+            if (index == other || item.connector == null || item.connector.route == Connector.Route.CURVED
+                    || other > index && usesJumps(item)) continue;
+            rendered.connectorPath.collectJumps(item.connectorPath, radius, crossings);
+        }
+        crossings.sort(Comparator.comparingInt((ConnectorPath.Jump jump) -> jump.segment)
+                .thenComparingDouble(jump -> jump.offset));
+        if (moving == null) jumps.put(rendered, crossings);
+        return crossings;
+    }
+
+    private static boolean usesJumps(BoardItem item) {
+        return item.connector != null && item.connector.jumps && item.connector.route != Connector.Route.CURVED;
+    }
+
+    private void drawHandles(Canvas canvas, BoardItem item) {
+        if (item.connector != null) {
+            drawHandle(canvas, item.connectorPath.point(0), false);
+            drawHandle(canvas, item.connectorPath.point(1), false);
+            drawHandle(canvas, bendHandle(item), true);
+        } else if (item.canConnect()) {
+            for (Connector.Port port : SIDES) drawHandle(canvas, portHandle(item, port), false);
+        }
+    }
+
+    private void drawHandle(Canvas canvas, PointF point, boolean bend) {
+        float radius = (bend ? 4.5f : 5.5f) / zoom;
+        paint.setColor(Color.WHITE);
+        paint.setStyle(Paint.Style.FILL);
+        if (bend) canvas.drawRect(point.x - radius, point.y - radius, point.x + radius, point.y + radius, paint);
+        else canvas.drawCircle(point.x, point.y, radius, paint);
+        paint.setColor(Color.BLACK);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(1.5f / zoom);
+        if (bend) canvas.drawRect(point.x - radius, point.y - radius, point.x + radius, point.y + radius, paint);
+        else canvas.drawCircle(point.x, point.y, radius, paint);
+    }
+
+    private PointF portHandle(BoardItem item, Connector.Port port) {
+        PointF point = item.anchor(port, null);
+        float offset = 11 / zoom;
+        if (port == Connector.Port.TOP) point.y -= offset;
+        if (port == Connector.Port.RIGHT) point.x += offset;
+        if (port == Connector.Port.BOTTOM) point.y += offset;
+        if (port == Connector.Port.LEFT) point.x -= offset;
+        return point;
+    }
+
+    private PointF bendHandle(BoardItem resolved) {
+        PointF point = resolved.connectorPath.bend();
+        if (resolved.labelAt(point.x, point.y, 5 / zoom) >= 0) point.y -= 17 / zoom;
+        return point;
     }
 
     private void drawGrid(Canvas canvas) {
@@ -376,6 +538,48 @@ final class BoardView extends View {
         return true;
     }
 
+    @Override
+    public boolean onHoverEvent(MotionEvent event) {
+        BoardItem chosen = selectedItem();
+        Connector.Port port = Connector.Port.AUTO;
+        if (event.getActionMasked() != MotionEvent.ACTION_HOVER_EXIT && gesture == Gesture.NONE
+                && tool == Tool.SELECT && chosen != null && chosen.canConnect()
+                && !isMinimapHit(event.getX(), event.getY())) {
+            PointF point = new PointF(worldX(event.getX()), worldY(event.getY()));
+            for (Connector.Port side : SIDES) {
+                if (near(point, portHandle(chosen, side), 10 / zoom)) {
+                    port = side;
+                    break;
+                }
+            }
+        }
+        if (port != Connector.Port.AUTO) {
+            if (hoverPort != port) {
+                hoverPort = port;
+                BoardItem target = nextInDirection(chosen, port);
+                hoverStep = target == null ? nextShape(chosen, port) : null;
+                if (target == null) target = hoverStep;
+                Connector style = quickStyle(port).withStyle(Connector.Route.ELBOW,
+                        Connector.Head.NONE, Connector.Head.ARROW, true);
+                hoverLink = BoardItem.connection(chosen.center(), target.center(), penWidth, chosen,
+                        target, style).resolveArrow(chosen, target);
+                invalidate();
+            }
+            return true;
+        }
+        clearPortPreview();
+        return super.onHoverEvent(event);
+    }
+
+    private void clearPortPreview() {
+        if (hoverLink != null) {
+            hoverLink = null;
+            hoverStep = null;
+            hoverPort = Connector.Port.AUTO;
+            invalidate();
+        }
+    }
+
     private boolean usesNativeInput(MotionEvent event, int index) {
         return !isMinimapHit(event.getX(index), event.getY(index)) && nativeStylus && event.getToolType(index) == MotionEvent.TOOL_TYPE_STYLUS
                 && (event.getButtonState() & MotionEvent.BUTTON_STYLUS_PRIMARY) == 0;
@@ -386,6 +590,7 @@ final class BoardView extends View {
     }
 
     private void start(MotionEvent event, int index) {
+        clearPortPreview();
         pointer = event.getPointerId(index);
         lastX = event.getX(index);
         lastY = event.getY(index);
@@ -402,18 +607,70 @@ final class BoardView extends View {
             gesture = Gesture.ERASE;
             erase(startX, startY);
         } else if (tool == Tool.SELECT) {
-            selected = findItem(startX, startY, 12 / zoom);
-            gesture = selected >= 0 ? Gesture.MOVE : Gesture.PAN;
+            startSelection();
         } else if (tool == Tool.PEN) {
             gesture = Gesture.DRAW;
             points.add(new PointF(startX, startY));
             preview.moveTo(startX, startY);
         } else {
             gesture = Gesture.SHAPE;
-            if (tool == Tool.ARROW) arrowStart = findNode(startX, startY, 10 / zoom);
+            if (tool == Tool.ARROW || tool == Tool.LINE) {
+                arrowStart = findNode(startX, startY, 16 / zoom);
+                if (arrowStart != null) startPort = nearbyPort(arrowStart, new PointF(startX, startY));
+            }
         }
         onInteraction.run();
         invalidate();
+    }
+
+    private void startSelection() {
+        PointF point = new PointF(startX, startY);
+        BoardItem chosen = selectedItem();
+        if (chosen != null) {
+            if (chosen.connector != null) {
+                BoardItem geometry = resolved(chosen);
+                boolean nearStart = near(point, geometry.connectorPath.point(0), 10 / zoom);
+                if (nearStart || near(point, geometry.connectorPath.point(1), 10 / zoom)) {
+                    startEndpoint = nearStart;
+                    gesture = Gesture.ENDPOINT;
+                    return;
+                }
+                if (near(point, bendHandle(geometry), 8 / zoom)) {
+                    gesture = Gesture.BEND;
+                    return;
+                }
+                draggedLabel = geometry.labelAt(startX, startY, 4 / zoom);
+                if (draggedLabel >= 0) {
+                    gesture = Gesture.LABEL;
+                    return;
+                }
+            } else if (chosen.canConnect()) {
+                for (Connector.Port port : SIDES) {
+                    if (near(point, portHandle(chosen, port), 10 / zoom)) {
+                        gesture = Gesture.CONNECT;
+                        arrowStart = chosen;
+                        startPort = port;
+                        return;
+                    }
+                }
+            }
+        }
+        selected = findItem(startX, startY, 12 / zoom);
+        gesture = selected >= 0 ? Gesture.MOVE : Gesture.PAN;
+    }
+
+    private static boolean near(PointF a, PointF b, float radius) {
+        float dx = a.x - b.x;
+        float dy = a.y - b.y;
+        return dx * dx + dy * dy <= radius * radius;
+    }
+
+    private Connector.Port nearbyPort(BoardItem item, PointF point) {
+        for (Connector.Port port : SIDES) {
+            if (near(item.anchor(port, null), point, 10 / zoom)
+                    || near(portHandle(item, port), point, 9 / zoom)) return port;
+        }
+        return Connector.Port.AUTO;
     }
 
     private int findItem(float x, float y, float radius) {
@@ -427,9 +684,15 @@ final class BoardView extends View {
     }
 
     private BoardItem findNode(float x, float y, float radius) {
+        PointF point = new PointF(x, y);
         for (int i = items.size() - 1; i >= 0; i--) {
             BoardItem item = items.get(i);
             if (item.containsNode(x, y, radius)) return item;
+            if (item.canConnect()) {
+                for (Connector.Port port : SIDES) {
+                    if (near(point, portHandle(item, port), 9 / zoom)) return item;
+                }
+            }
         }
         return null;
     }
@@ -482,6 +745,14 @@ final class BoardView extends View {
                 break;
             case SHAPE:
                 updateShape(worldX(x) - startX, worldY(y) - startY);
+                break;
+            case CONNECT:
+                previewConnection(worldX(x), worldY(y), true);
+                break;
+            case ENDPOINT:
+            case BEND:
+            case LABEL:
+                updateConnectionGesture(worldX(x), worldY(y));
                 break;
             case ERASE:
                 for (int history = 0; history < event.getHistorySize(); history++) {
@@ -537,6 +808,109 @@ final class BoardView extends View {
         }
     }
 
+    private void updateConnectionGesture(float x, float y) {
+        BoardItem chosen = selectedItem();
+        if (moving == null && near(new PointF(x, y), new PointF(startX, startY), 4 / zoom)) return;
+        PointF point = new PointF(x, y);
+        BoardItem geometry = resolved(chosen);
+        if (gesture == Gesture.ENDPOINT) {
+            snapTarget = findNode(x, y, 16 / zoom);
+            if (snapTarget != null && snapTarget.id.equals(startEndpoint ? chosen.to : chosen.from)) snapTarget = null;
+            Connector.Port side = snapTarget == null ? Connector.Port.AUTO : nearbyPort(snapTarget, point);
+            moving = chosen.withEndpoint(startEndpoint, point, snapTarget, side);
+        } else if (gesture == Gesture.BEND) {
+            PointF visibleHandle = bendHandle(geometry);
+            PointF bend = geometry.connectorPath.bend();
+            point.offset(bend.x - visibleHandle.x, bend.y - visibleHandle.y);
+            moving = chosen.withConnector(chosen.connector.withBend(point), chosen.width);
+        } else {
+            Connector.Label label = chosen.connector.labels.get(draggedLabel);
+            float position = geometry.connectorPath.fractionNear(x, y);
+            moving = chosen.withConnector(chosen.connector.withLabel(draggedLabel, label.text, position), chosen.width);
+        }
+    }
+
+    private void previewConnection(float x, float y, boolean arrow) {
+        PointF start = new PointF(startX, startY);
+        PointF end = new PointF(x, y);
+        if (near(start, end, 4 / zoom)) {
+            shape = null;
+            snapTarget = null;
+            return;
+        }
+        snapTarget = findNode(x, y, 16 / zoom);
+        if (snapTarget != null && snapTarget == arrowStart) {
+            shape = null;
+            return;
+        }
+        Connector.Port endPort = snapTarget == null ? Connector.Port.AUTO : nearbyPort(snapTarget, end);
+        Connector style = Connector.legacy(arrow, "").withPorts(startPort, endPort);
+        if (gesture == Gesture.CONNECT) style = style.withStyle(Connector.Route.ELBOW,
+                style.fromHead, style.toHead, style.dashed);
+        shape = BoardItem.connection(start, end, penWidth, arrowStart, snapTarget, style);
+    }
+
+    private static float sideX(Connector.Port side) {
+        return side == Connector.Port.RIGHT ? 1 : side == Connector.Port.LEFT ? -1 : 0;
+    }
+
+    private static float sideY(Connector.Port side) {
+        return side == Connector.Port.BOTTOM ? 1 : side == Connector.Port.TOP ? -1 : 0;
+    }
+
+    private BoardItem nextInDirection(BoardItem source, Connector.Port side) {
+        PointF start = source.center();
+        float directionX = sideX(side);
+        float directionY = sideY(side);
+        BoardItem nearest = null;
+        float best = 270 / zoom;
+        for (BoardItem item : items) {
+            if (item == source || !item.canConnect()) continue;
+            PointF center = item.center();
+            float dx = center.x - start.x;
+            float dy = center.y - start.y;
+            float forward = dx * directionX + dy * directionY;
+            float sideways = Math.abs(dx * directionY - dy * directionX);
+            float distance = forward + sideways * 2;
+            if (forward > 0 && sideways < 45 / zoom && distance < best) {
+                nearest = item;
+                best = distance;
+            }
+        }
+        return nearest;
+    }
+
+    private BoardItem nextShape(BoardItem source, Connector.Port side) {
+        PointF start = source.center();
+        RectF size = new RectF();
+        source.bounds(size);
+        BoardItem.Kind kind = source.isNode() ? source.kind : BoardItem.Kind.RECTANGLE;
+        float nodeWidth = source.isNode() ? Math.max(60, Math.abs(source.endX)) : 100;
+        float nodeHeight = source.isNode() ? Math.max(40, Math.abs(source.endY)) : 56;
+        float x = start.x + sideX(side) * (size.width() / 2 + nodeWidth / 2 + 50);
+        float y = start.y + sideY(side) * (size.height() / 2 + nodeHeight / 2 + 50);
+        return BoardItem.shape(kind, x - nodeWidth / 2, y - nodeHeight / 2, nodeWidth, nodeHeight,
+                source.isNode() ? source.width : 2);
+    }
+
+    private static Connector quickStyle(Connector.Port port) {
+        return Connector.legacy(true, "").withPorts(port, Connector.Port.AUTO)
+                .withStyle(Connector.Route.ELBOW, Connector.Head.NONE, Connector.Head.ARROW, false);
+    }
+
+    private void quickConnect() {
+        BoardItem nearest = nextInDirection(arrowStart, startPort);
+        record(new ArrayList<>(items));
+        if (nearest == null) {
+            nearest = nextShape(arrowStart, startPort).withIdentity();
+            items.add(nearest);
+        }
+        items.add(BoardItem.connection(arrowStart.center(), nearest.center(), penWidth,
+                arrowStart, nearest, quickStyle(startPort)));
+        selected = items.indexOf(nearest);
+        changed();
+    }
+
     private void updateShape(float dx, float dy) {
         if (Math.hypot(dx, dy) * zoom < 4) {
             shape = null;
@@ -544,14 +918,13 @@ final class BoardView extends View {
         }
         switch (tool) {
             case ARROW:
-                BoardItem end = findNode(startX + dx, startY + dy, 10 / zoom);
-                shape = end != null && end == arrowStart ? null
-                        : BoardItem.arrow(startX, startY, dx, dy, penWidth, arrowStart, end);
+            case LINE:
+                previewConnection(startX + dx, startY + dy, tool == Tool.ARROW);
                 break;
             case RECTANGLE: shape = BoardItem.shape(BoardItem.Kind.RECTANGLE, startX, startY, dx, dy, penWidth); break;
             case ELLIPSE: shape = BoardItem.shape(BoardItem.Kind.ELLIPSE, startX, startY, dx, dy, penWidth); break;
             case DIAMOND: shape = BoardItem.shape(BoardItem.Kind.DIAMOND, startX, startY, dx, dy, penWidth); break;
-            default: shape = BoardItem.shape(BoardItem.Kind.LINE, startX, startY, dx, dy, penWidth); break;
+            default: break;
         }
     }
 
@@ -568,7 +941,9 @@ final class BoardView extends View {
 
     private void removeItem(BoardItem item) {
         items.remove(item);
-        if (item.isNode()) {
+        connections.clear();
+        jumps.clear();
+        if (item.canConnect()) {
             items.removeIf(other -> item.id.equals(other.from) || item.id.equals(other.to));
             nodes.remove(item.id);
         }
@@ -578,8 +953,11 @@ final class BoardView extends View {
         BoardItem tapped = gesture == Gesture.MOVE && moving == null ? selectedItem() : null;
         if (gesture == Gesture.DRAW) {
             addItem(BoardItem.ink(points, penWidth));
-        } else if (gesture == Gesture.SHAPE && shape != null) {
+        } else if ((gesture == Gesture.SHAPE || gesture == Gesture.CONNECT) && shape != null) {
+            if (gesture == Gesture.CONNECT) selected = items.size();
             addItem(shape.isNode() ? shape.withIdentity() : shape);
+        } else if (gesture == Gesture.CONNECT && snapTarget == null) {
+            quickConnect();
         } else if (beforeErase != null) {
             record(beforeErase);
             changed();
@@ -587,12 +965,27 @@ final class BoardView extends View {
             record(new ArrayList<>(items));
             items.set(selected, moving);
             changed();
+        } else if (gesture == Gesture.BEND) {
+            tapBend();
         } else if (viewportChanged) {
             changed();
         }
         clearPreview(false);
         resetGesture();
         if (tapped != null && tapped.kind == BoardItem.Kind.MARKDOWN) openDocument.accept(tapped);
+    }
+
+    private void tapBend() {
+        BoardItem item = selectedItem();
+        long now = SystemClock.uptimeMillis();
+        if (item != null && item == lastBendTap && item.connector.hasBend
+                && now - lastBendTapTime <= ViewConfiguration.getDoubleTapTimeout()) {
+            updateConnection(item, item.connector.withBend(null), item.width);
+            lastBendTap = null;
+        } else {
+            lastBendTap = item;
+            lastBendTapTime = now;
+        }
     }
 
     void cancelGesture() {
@@ -615,6 +1008,9 @@ final class BoardView extends View {
         beforeErase = null;
         shape = null;
         arrowStart = null;
+        snapTarget = null;
+        startPort = Connector.Port.AUTO;
+        draggedLabel = -1;
         moving = null;
         points.clear();
         preview.reset();
@@ -657,7 +1053,7 @@ final class BoardView extends View {
             for (PointF point : worldPoints) {
                 if (geometry.hit(point.x, point.y, 12 / zoom)) {
                     erased.add(item);
-                    if (item.isNode()) erasedNodes.add(item.id);
+                    if (item.canConnect()) erasedNodes.add(item.id);
                     break;
                 }
             }

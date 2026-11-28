@@ -41,4 +41,20 @@
     <string name="import_failed">Could not import the file. Choose a Markdown file up to 1 MB.</string>
     <string name="diagram_error">Could not render the Mermaid diagram.</string>
     <string name="minimap">Minimap</string>
+    <string name="connection_style">Connection settings</string>
+    <string name="connection_labels">Connection labels</string>
+    <string name="add_label">Add label</string>
+    <string name="delete_label">Remove label</string>
+    <string name="insert_step">Insert flowchart step</string>
+    <string name="route_straight">Straight connection</string>
+    <string name="route_elbow">Right-angle connection</string>
+    <string name="route_curved">Curved connection</string>
+    <string name="start_head">Start</string>
+    <string name="end_head">End</string>
+    <string name="no_head">No arrowhead</string>
+    <string name="open_head">Open arrowhead</string>
+    <string name="filled_head">Filled arrowhead</string>
+    <string name="dashed">Dashed line</string>
+    <string name="line_jumps">Line jumps (straight and right-angle)</string>
+    <string name="reset_path">Reset path</string>
 </resources>

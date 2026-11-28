@@ -41,4 +41,20 @@
     <string name="import_failed">Import fehlgeschlagen. Wähle eine Markdown-Datei bis 1 MB.</string>
     <string name="diagram_error">Das Mermaid-Diagramm konnte nicht gerendert werden.</string>
     <string name="minimap">Minimap</string>
+    <string name="connection_style">Verbindungseinstellungen</string>
+    <string name="connection_labels">Verbindungsbeschriftungen</string>
+    <string name="add_label">Beschriftung hinzufügen</string>
+    <string name="delete_label">Beschriftung entfernen</string>
+    <string name="insert_step">Flowchart-Schritt einfügen</string>
+    <string name="route_straight">Gerade Verbindung</string>
+    <string name="route_elbow">Rechtwinklige Verbindung</string>
+    <string name="route_curved">Gekrümmte Verbindung</string>
+    <string name="start_head">Anfang</string>
+    <string name="end_head">Ende</string>
+    <string name="no_head">Ohne Pfeilspitze</string>
+    <string name="open_head">Offene Pfeilspitze</string>
+    <string name="filled_head">Gefüllte Pfeilspitze</string>
+    <string name="dashed">Gestrichelte Linie</string>
+    <string name="line_jumps">Linienbrücken (gerade und rechtwinklig)</string>
+    <string name="reset_path">Verlauf zurücksetzen</string>
 </resources>
