@@ -83,7 +83,8 @@ public final class MainActivity extends Activity {
     private MarkdownWebView reader;
     private View documentScreen;
     private BoardItem openedDocument;
-    private String restoreDocument, restoreClipboard;
+    private String restoreDocument, legacyShapeClipboard;
+    private BoardClipboard restoreClipboard;
     private boolean resumed;
     private boolean nativeAvailable = true;
     private boolean saveFailed;
@@ -106,8 +107,10 @@ public final class MainActivity extends Activity {
         if (state != null) {
             tool = BoardView.Tool.valueOf(state.getString("tool", BoardView.Tool.PEN.name()));
             restoreDocument = state.getString("document");
-            restoreClipboard = state.getString("shapeClipboard");
+            legacyShapeClipboard = state.getString("shapeClipboard");
         }
+        Object retained = getLastNonConfigurationInstance();
+        if (retained instanceof BoardClipboard) restoreClipboard = (BoardClipboard) retained;
         store = new BoardStore(getFilesDir());
         frame = new FrameLayout(this);
         frame.setBackgroundColor(Color.WHITE);
@@ -119,14 +122,12 @@ public final class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle out) {
         out.putString("tool", tool.name());
         if (openedDocument != null) out.putString("document", openedDocument.id);
-        try {
-            BoardItem copy = board == null ? null : board.copiedShape();
-            String value = copy == null ? restoreClipboard : copy.toJson().toString();
-            if (value != null) out.putString("shapeClipboard", value);
-        } catch (JSONException error) {
-            android.util.Log.w("Inkboard", "Could not save the shape clipboard", error);
-        }
         super.onSaveInstanceState(out);
+    }
+
+    @Override
+    public Object onRetainNonConfigurationInstance() {
+        return board == null ? restoreClipboard : board.clipboard();
     }
 
     private void openBoard() {
@@ -169,13 +170,16 @@ public final class MainActivity extends Activity {
         board = new BoardView(this, state, booxDevice, this::boardChanged, this::updateInteraction,
                 this::openDocument, thumbnails::get, this::editShapeAt, this::showShapeActions);
         if (restoreClipboard != null) {
+            board.restoreClipboard(restoreClipboard);
+        } else if (legacyShapeClipboard != null) {
             try {
-                board.copyShape(BoardItem.fromJson(new JSONObject(restoreClipboard)));
+                board.copyShape(BoardItem.fromJson(new JSONObject(legacyShapeClipboard)));
             } catch (JSONException | IllegalArgumentException error) {
                 android.util.Log.w("Inkboard", "Could not restore the shape clipboard", error);
             }
-            restoreClipboard = null;
         }
+        restoreClipboard = null;
+        legacyShapeClipboard = null;
         board.setOnDragListener((view, event) -> receiveDrop(event));
         board.setTool(tool);
         board.setPenWidth(penWidth);
@@ -502,25 +506,81 @@ public final class MainActivity extends Activity {
     }
 
     private void showSelectionActions() {
-        LinearLayout panel = row(4);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
         PopupWindow popup = newBoardPopup(panel);
+        LinearLayout clipboard = row(4);
+        addMenuAction(clipboard, popup, R.drawable.ic_copy_shape, R.string.copy_selection, () -> {
+            board.copySelection();
+            Toast.makeText(this, R.string.selection_copied, Toast.LENGTH_SHORT).show();
+        });
+        addMenuAction(clipboard, popup, R.drawable.ic_duplicate, R.string.duplicate_selection, board::duplicateSelection);
+        addMenuAction(clipboard, popup, R.drawable.ic_delete, R.string.delete_selection, board::deleteSelection);
+        panel.addView(clipboard);
+        LinearLayout editing = row(4);
         if (board.canGroupSelection()) {
-            panel.addView(icon(R.drawable.ic_group, R.string.group_selection, () -> {
-                popup.dismiss();
-                board.groupSelection();
-            }));
+            addMenuAction(editing, popup, R.drawable.ic_group, R.string.group_selection, board::groupSelection);
         }
         if (board.canUngroupSelection()) {
-            panel.addView(icon(R.drawable.ic_ungroup, R.string.ungroup_selection, () -> {
-                popup.dismiss();
-                board.ungroupSelection();
-            }));
+            addMenuAction(editing, popup, R.drawable.ic_ungroup, R.string.ungroup_selection, board::ungroupSelection);
         }
-        panel.addView(icon(R.drawable.ic_delete, R.string.delete_selection, () -> {
-            popup.dismiss();
-            board.deleteSelection();
-        }));
+        if (board.canArrangeSelection()) {
+            addMenuAction(editing, popup, R.drawable.ic_arrange, R.string.arrange_selection, this::showArrange);
+        }
+        if (board.canLockSelection()) {
+            addMenuAction(editing, popup, R.drawable.ic_lock, R.string.lock_selection,
+                    () -> board.setSelectionLocked(true));
+        }
+        if (board.canUnlockSelection()) {
+            addMenuAction(editing, popup, R.drawable.ic_unlock, R.string.unlock_selection,
+                    () -> board.setSelectionLocked(false));
+        }
+        panel.addView(editing);
         popup.showAsDropDown(selectionActions, 0, 0, Gravity.END);
+    }
+
+    private void addMenuAction(LinearLayout row, PopupWindow popup, int drawable, int title, Runnable action) {
+        row.addView(icon(drawable, title, () -> {
+            popup.dismiss();
+            action.run();
+        }));
+    }
+
+    private void showArrange() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(12), dp(6), dp(12), dp(8));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(R.string.arrange_selection)
+                .setView(panel).setNegativeButton(R.string.cancel, null).create();
+        SelectionLayout layout = board.selectionLayout();
+        addArrangeRow(panel, dialog, layout,
+                new SelectionLayout.Action[]{SelectionLayout.Action.LEFT, SelectionLayout.Action.CENTER_X,
+                        SelectionLayout.Action.RIGHT, SelectionLayout.Action.DISTRIBUTE_X},
+                new int[]{R.drawable.ic_align_left, R.drawable.ic_align_center_x, R.drawable.ic_align_right,
+                        R.drawable.ic_distribute_x},
+                new int[]{R.string.align_left, R.string.align_center_x, R.string.align_right, R.string.distribute_x});
+        addArrangeRow(panel, dialog, layout,
+                new SelectionLayout.Action[]{SelectionLayout.Action.TOP, SelectionLayout.Action.CENTER_Y,
+                        SelectionLayout.Action.BOTTOM, SelectionLayout.Action.DISTRIBUTE_Y},
+                new int[]{R.drawable.ic_align_top, R.drawable.ic_align_center_y, R.drawable.ic_align_bottom,
+                        R.drawable.ic_distribute_y},
+                new int[]{R.string.align_top, R.string.align_center_y, R.string.align_bottom, R.string.distribute_y});
+        dialog.show();
+    }
+
+    private void addArrangeRow(LinearLayout panel, AlertDialog dialog, SelectionLayout layout,
+                               SelectionLayout.Action[] actions, int[] icons, int[] titles) {
+        LinearLayout row = row(0);
+        for (int i = 0; i < actions.length; i++) {
+            SelectionLayout.Action action = actions[i];
+            ImageButton button = icon(icons[i], titles[i], () -> {
+                dialog.dismiss();
+                board.arrangeSelection(action);
+            });
+            enable(button, layout.canApply(action));
+            row.addView(button);
+        }
+        panel.addView(row);
     }
 
     private static void enable(ImageButton button, boolean enabled) {
@@ -768,15 +828,15 @@ public final class MainActivity extends Activity {
     }
 
     private void showShapeActions(BoardItem item, PointF position) {
-        if (item == null && board.copiedShape() == null) {
-            Toast.makeText(this, R.string.copy_first, Toast.LENGTH_SHORT).show();
+        if (item == null && board.clipboard() == null) {
+            Toast.makeText(this, R.string.copy_selection_first, Toast.LENGTH_SHORT).show();
             return;
         }
         LinearLayout menu = row(4);
         menu.setPadding(dp(4), dp(4), dp(4), dp(4));
         PopupWindow popup = newBoardPopup(menu);
         if (item == null) {
-            menu.addView(icon(R.drawable.ic_paste_shape, R.string.paste_shape, () -> {
+            menu.addView(icon(R.drawable.ic_paste_shape, R.string.paste_selection, () -> {
                 popup.dismiss();
                 board.pasteShape(position);
             }));

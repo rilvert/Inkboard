@@ -70,4 +70,20 @@
     <string name="group_selection">Auswahl gruppieren</string>
     <string name="ungroup_selection">Gruppierung aufheben</string>
     <string name="delete_selection">Auswahl löschen</string>
+    <string name="copy_selection">Auswahl kopieren</string>
+    <string name="copy_selection_first">Kopiere zuerst ein Element.</string>
+    <string name="paste_selection">Auswahl einfügen</string>
+    <string name="selection_copied">Auswahl kopiert</string>
+    <string name="duplicate_selection">Auswahl duplizieren</string>
+    <string name="lock_selection">Position sperren</string>
+    <string name="unlock_selection">Position entsperren</string>
+    <string name="arrange_selection">Ausrichten und verteilen</string>
+    <string name="align_left">Linksbündig ausrichten</string>
+    <string name="align_center_x">Horizontal mittig ausrichten</string>
+    <string name="align_right">Rechtsbündig ausrichten</string>
+    <string name="align_top">Oben ausrichten</string>
+    <string name="align_center_y">Vertikal mittig ausrichten</string>
+    <string name="align_bottom">Unten ausrichten</string>
+    <string name="distribute_x">Horizontal gleichmäßig verteilen</string>
+    <string name="distribute_y">Vertikal gleichmäßig verteilen</string>
 </resources>

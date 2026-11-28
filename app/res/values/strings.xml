@@ -70,4 +70,20 @@
     <string name="group_selection">Group selection</string>
     <string name="ungroup_selection">Ungroup selection</string>
     <string name="delete_selection">Delete selection</string>
+    <string name="copy_selection">Copy selection</string>
+    <string name="copy_selection_first">Copy an element before pasting.</string>
+    <string name="paste_selection">Paste selection</string>
+    <string name="selection_copied">Selection copied</string>
+    <string name="duplicate_selection">Duplicate selection</string>
+    <string name="lock_selection">Lock position</string>
+    <string name="unlock_selection">Unlock position</string>
+    <string name="arrange_selection">Align and distribute</string>
+    <string name="align_left">Align left edges</string>
+    <string name="align_center_x">Align horizontal centers</string>
+    <string name="align_right">Align right edges</string>
+    <string name="align_top">Align top edges</string>
+    <string name="align_center_y">Align vertical centers</string>
+    <string name="align_bottom">Align bottom edges</string>
+    <string name="distribute_x">Equal horizontal gaps</string>
+    <string name="distribute_y">Equal vertical gaps</string>
 </resources>
