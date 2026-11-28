@@ -4,12 +4,12 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
-import android.content.res.ColorStateList;
 import android.os.Bundle;
 import android.os.LocaleList;
 import android.text.InputFilter;
@@ -20,6 +20,8 @@ import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -41,13 +43,15 @@ public final class MainActivity extends Activity {
     private static final int BORDER = 0xffb0b0b0;
     private static final ExecutorService STORAGE = Executors.newSingleThreadExecutor();
 
-    private final EnumMap<BoardView.Tool, TextView> tools = new EnumMap<>(BoardView.Tool.class);
+    private final EnumMap<BoardView.Tool, ImageButton> tools = new EnumMap<>(BoardView.Tool.class);
     private final boolean booxDevice = BooxPen.isBoox();
     private FrameLayout frame;
     private BoardView board;
     private BoardStore store;
     private BooxPen booxPen;
-    private TextView undo, redo, zoom, width, noteAction, status;
+    private ImageButton undo, redo, noteAction;
+    private ImageView nativeIndicator;
+    private TextView zoom, width, status;
     private BoardView.Tool tool = BoardView.Tool.PEN;
     private boolean resumed;
     private boolean nativeAvailable = true;
@@ -114,9 +118,9 @@ public final class MainActivity extends Activity {
         if (failed) {
             panel.addView(action(getString(R.string.retry), R.string.retry, this::openBoard));
         }
-        TextView language = action(getString(R.string.language_short), R.string.language, this::chooseLanguage);
+        View language = icon(R.drawable.ic_language, R.string.language, this::chooseLanguage);
         frame.addView(panel, new FrameLayout.LayoutParams(-1, -1));
-        frame.addView(language, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END));
+        frame.addView(language, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.END));
     }
 
     private void createBoard(BoardStore.State state) {
@@ -147,22 +151,21 @@ public final class MainActivity extends Activity {
     }
 
     private View header() {
-        LinearLayout bar = row(14);
-        LinearLayout titles = new LinearLayout(this);
-        titles.setOrientation(LinearLayout.VERTICAL);
-        TextView app = label(getString(R.string.app_name), 20);
-        app.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        titles.addView(app);
-        titles.addView(label(getString(R.string.board_title), 12));
-        bar.addView(titles, new LinearLayout.LayoutParams(0, dp(58), 1));
-        titles.setGravity(Gravity.CENTER_VERTICAL);
-        undo = action("↶", R.string.undo, board::undo);
-        redo = action("↷", R.string.redo, board::redo);
-        undo.setTextSize(22);
-        redo.setTextSize(22);
+        LinearLayout bar = row(12);
+        TextView title = label(getString(R.string.app_name), 20);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        bar.addView(title, new LinearLayout.LayoutParams(0, dp(54), 1));
+        if (booxDevice) {
+            nativeIndicator = new ImageView(this);
+            nativeIndicator.setImageResource(R.drawable.ic_native);
+            nativeIndicator.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            bar.addView(nativeIndicator, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        }
+        undo = icon(R.drawable.ic_undo, R.string.undo, board::undo);
+        redo = icon(R.drawable.ic_redo, R.string.redo, board::redo);
         bar.addView(undo);
         bar.addView(redo);
-        bar.addView(action(getString(R.string.language_short), R.string.language, this::chooseLanguage));
+        bar.addView(icon(R.drawable.ic_language, R.string.language, this::chooseLanguage));
         return bar;
     }
 
@@ -171,51 +174,64 @@ public final class MainActivity extends Activity {
         scroller.setFillViewport(true);
         LinearLayout bar = row(8);
         bar.setPadding(dp(8), dp(5), dp(8), dp(5));
-        addTool(bar, BoardView.Tool.SELECT, R.string.select);
-        addTool(bar, BoardView.Tool.HAND, R.string.hand);
-        addTool(bar, BoardView.Tool.PEN, R.string.pen);
-        addTool(bar, BoardView.Tool.RECTANGLE, R.string.rectangle);
-        addTool(bar, BoardView.Tool.ELLIPSE, R.string.ellipse);
-        addTool(bar, BoardView.Tool.LINE, R.string.line);
-        addTool(bar, BoardView.Tool.ERASER, R.string.eraser);
-        bar.addView(action(getString(R.string.note), R.string.add_note, () -> showNote(null)));
-        scroller.addView(bar);
-        return scroller;
-    }
-
-    private void addTool(LinearLayout bar, BoardView.Tool type, int title) {
-        TextView button = action(getString(title), title, () -> chooseTool(type));
-        bar.addView(button);
-        tools.put(type, button);
-    }
-
-    private View footer() {
-        LinearLayout footer = new LinearLayout(this);
-        footer.setOrientation(LinearLayout.VERTICAL);
-
-        LinearLayout bar = row(8);
-        bar.addView(action("−", R.string.zoom_out, () -> board.zoomBy(1 / 1.25f)));
-        zoom = action("", R.string.fit, board::fit);
-        zoom.setMinWidth(dp(58));
-        bar.addView(zoom);
-        bar.addView(action("+", R.string.zoom_in, () -> board.zoomBy(1.25f)));
-        bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
-        width = action("", R.string.width, this::chooseWidth);
-        width.setBackground(background(false, true));
-        bar.addView(width);
-        footer.addView(bar);
-
-        LinearLayout lower = row(14);
-        status = label("", 12);
-        lower.addView(status, new LinearLayout.LayoutParams(0, dp(48), 1));
-        noteAction = action(getString(R.string.edit_note), R.string.edit_note, () -> {
+        addTool(bar, BoardView.Tool.SELECT, R.drawable.ic_select, R.string.select);
+        addTool(bar, BoardView.Tool.HAND, R.drawable.ic_hand, R.string.hand);
+        bar.addView(toolDivider());
+        addTool(bar, BoardView.Tool.PEN, R.drawable.ic_pen, R.string.pen);
+        addTool(bar, BoardView.Tool.RECTANGLE, R.drawable.ic_rectangle, R.string.rectangle);
+        addTool(bar, BoardView.Tool.ELLIPSE, R.drawable.ic_ellipse, R.string.ellipse);
+        addTool(bar, BoardView.Tool.LINE, R.drawable.ic_line, R.string.line);
+        addTool(bar, BoardView.Tool.ERASER, R.drawable.ic_eraser, R.string.eraser);
+        bar.addView(toolDivider());
+        bar.addView(icon(R.drawable.ic_note, R.string.add_note, () -> showNote(null)));
+        noteAction = icon(R.drawable.ic_edit_note, R.string.edit_note, () -> {
             BoardItem note = board.selectedNote();
             if (note != null) {
                 showNote(note);
             }
         });
-        lower.addView(noteAction);
-        footer.addView(lower);
+        bar.addView(noteAction);
+        scroller.addView(bar);
+        return scroller;
+    }
+
+    private void addTool(LinearLayout bar, BoardView.Tool type, int drawable, int title) {
+        ImageButton button = icon(drawable, title, () -> chooseTool(type));
+        bar.addView(button);
+        tools.put(type, button);
+    }
+
+    private View toolDivider() {
+        View line = new View(this);
+        line.setBackgroundColor(BORDER);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(1), dp(24));
+        params.setMargins(dp(4), 0, dp(4), 0);
+        line.setLayoutParams(params);
+        return line;
+    }
+
+    private View footer() {
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout bar = row(8);
+        bar.addView(icon(R.drawable.ic_minus, R.string.zoom_out, () -> board.zoomBy(1 / 1.25f)));
+        zoom = label("", 14);
+        zoom.setGravity(Gravity.CENTER);
+        zoom.setMinWidth(dp(58));
+        bar.addView(zoom);
+        bar.addView(icon(R.drawable.ic_plus, R.string.zoom_in, () -> board.zoomBy(1.25f)));
+        bar.addView(icon(R.drawable.ic_fit, R.string.fit, board::fit));
+        bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        width = action("", R.string.width, this::chooseWidth);
+        width.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_width, 0, 0, 0);
+        width.setCompoundDrawablePadding(dp(7));
+        width.setBackground(background(false, true));
+        bar.addView(width);
+        footer.addView(bar);
+        status = label(getString(R.string.save_error), 13);
+        status.setPadding(dp(14), dp(8), dp(14), dp(8));
+        status.setVisibility(View.GONE);
+        footer.addView(status);
         return footer;
     }
 
@@ -242,6 +258,26 @@ public final class MainActivity extends Activity {
         return view;
     }
 
+    private ImageButton icon(int image, int description, Runnable callback) {
+        ImageButton button = new ImageButton(this);
+        button.setMinimumWidth(dp(48));
+        button.setMinimumHeight(dp(48));
+        button.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        button.setImageResource(image);
+        button.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        button.setPadding(dp(12), dp(12), dp(12), dp(12));
+        configureAction(button, description, callback);
+        return button;
+    }
+
+    private void configureAction(View button, int description, Runnable callback) {
+        button.setContentDescription(getString(description));
+        button.setTooltipText(getString(description));
+        button.setBackground(background(false, false));
+        button.setOnClickListener(view -> callback.run());
+        button.setFocusable(true);
+    }
+
     private TextView action(String text, int description, Runnable callback) {
         TextView button = label(text, 14);
         button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
@@ -249,11 +285,7 @@ public final class MainActivity extends Activity {
         button.setMinWidth(dp(46));
         button.setMinHeight(dp(48));
         button.setPadding(dp(10), 0, dp(10), 0);
-        button.setContentDescription(getString(description));
-        button.setTooltipText(getString(description));
-        button.setBackground(background(false, false));
-        button.setOnClickListener(view -> callback.run());
-        button.setFocusable(true);
+        configureAction(button, description, callback);
         button.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override
             public void onInitializeAccessibilityNodeInfo(View host,
@@ -279,10 +311,10 @@ public final class MainActivity extends Activity {
         tool = next;
         board.setTool(next);
         for (BoardView.Tool choice : tools.keySet()) {
-            TextView button = tools.get(choice);
+            ImageButton button = tools.get(choice);
             boolean active = choice == next;
             button.setSelected(active);
-            button.setTextColor(active ? Color.WHITE : DARK);
+            button.setColorFilter(active ? Color.WHITE : DARK);
             button.setBackground(background(active, false));
         }
         updateInteraction();
@@ -294,27 +326,25 @@ public final class MainActivity extends Activity {
         }
         enable(undo, board.canUndo());
         enable(redo, board.canRedo());
-        String percent = getString(R.string.zoom_percent, board.zoomPercent());
-        zoom.setText(percent);
-        zoom.setContentDescription(getString(R.string.fit) + ", " + percent);
-        width.setText(getString(R.string.width_chip, penWidth));
-        width.setContentDescription(getString(R.string.width) + ", " + penWidth);
-        noteAction.setVisibility(board.selectedNote() != null ? View.VISIBLE : View.GONE);
-        if (saveFailed) {
-            status.setText(R.string.save_error);
-        } else if (tool == BoardView.Tool.SELECT) {
-            status.setText(R.string.select_help);
-        } else if (booxDevice) {
-            status.setText(tool == BoardView.Tool.PEN
-                    ? (nativeAvailable ? R.string.native_on : R.string.native_off) : R.string.finger_pan);
-        } else {
-            status.setText(R.string.touch_help);
+        zoom.setText(getString(R.string.zoom_percent, board.zoomPercent()));
+        width.setText(String.valueOf(penWidth));
+        width.setContentDescription(getString(R.string.width_value, penWidth));
+        width.setTooltipText(getString(R.string.width_value, penWidth));
+        enable(noteAction, board.selectedNote() != null);
+        status.setVisibility(saveFailed ? View.VISIBLE : View.GONE);
+        if (nativeIndicator != null) {
+            boolean nativePen = nativeAvailable && tool == BoardView.Tool.PEN;
+            nativeIndicator.setVisibility(tool == BoardView.Tool.PEN ? View.VISIBLE : View.INVISIBLE);
+            nativeIndicator.setColorFilter(nativePen ? DARK : 0xff8a8a8a);
+            String description = getString(nativePen ? R.string.native_on : R.string.native_off);
+            nativeIndicator.setContentDescription(description);
+            nativeIndicator.setTooltipText(description);
         }
     }
 
-    private static void enable(TextView button, boolean enabled) {
+    private static void enable(ImageButton button, boolean enabled) {
         button.setEnabled(enabled);
-        button.setTextColor(enabled ? DARK : 0xffa0a0a0);
+        button.setColorFilter(enabled ? DARK : 0xffa0a0a0);
     }
 
     private void boardChanged() {
