@@ -661,13 +661,21 @@ public final class MainActivity extends Activity {
         BoardItem.Kind[] kinds = {BoardItem.Kind.RECTANGLE, BoardItem.Kind.DIAMOND, BoardItem.Kind.ELLIPSE};
         int[] labels = {R.string.rectangle, R.string.diamond, R.string.ellipse};
         int[] icons = {R.drawable.ic_rectangle, R.drawable.ic_diamond, R.drawable.ic_ellipse};
-        LinearLayout panel = row(16);
-        panel.setPadding(dp(16), dp(6), dp(16), dp(6));
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(title)
-                .setView(panel)
-                .setNegativeButton(R.string.cancel, null)
-                .create();
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(16), dp(8), dp(16), dp(16));
+        AlertDialog dialog = new AlertDialog.Builder(this).setView(content).create();
+
+        LinearLayout header = row(0);
+        TextView heading = label(getString(title), 19);
+        heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        heading.setAccessibilityHeading(true);
+        header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1f));
+        header.addView(icon(R.drawable.ic_close, R.string.cancel, dialog::dismiss));
+        content.addView(header);
+
+        LinearLayout choices = row(0);
+        choices.setPadding(0, dp(8), 0, 0);
         for (int i = 0; i < kinds.length; i++) {
             BoardItem.Kind choice = kinds[i];
             ImageButton button = icon(icons[i], labels[i], () -> {
@@ -675,8 +683,14 @@ public final class MainActivity extends Activity {
                 action.accept(choice);
             });
             setIconSelected(button, choice == selected);
-            panel.addView(button);
+            button.setBackground(background(choice == selected, true));
+            button.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            button.setPadding(dp(16), dp(16), dp(16), dp(16));
+            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(0, dp(68), 1f);
+            if (i > 0) size.setMarginStart(dp(8));
+            choices.addView(button, size);
         }
+        content.addView(choices, new LinearLayout.LayoutParams(-1, -2));
         dialog.show();
     }
 
