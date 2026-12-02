@@ -37,6 +37,10 @@
     <string name="source_and_preview">Quelltext und Vorschau</string>
     <string name="preview_only">Nur Vorschau</string>
     <string name="import_failed">Import fehlgeschlagen. Wähle eine Markdown- oder Mermaid-Datei bis 1 MB.</string>
+    <string name="diagram_actual_size">Originalgröße</string>
+    <string name="diagram_fit_width">An Breite anpassen</string>
+    <string name="diagram_zoom_in">Vergrößern</string>
+    <string name="diagram_zoom_out">Verkleinern</string>
     <string name="diagram_error">Das Mermaid-Diagramm konnte nicht gerendert werden.</string>
     <string name="minimap">Minimap</string>
     <string name="connection_style">Verbindungseinstellungen</string>
@@ -174,6 +178,10 @@
     <string name="cylinder">Datenbankzylinder</string>
     <string name="subroutine">Unterprozess</string>
     <string name="restore_native_diagrams">In bearbeitbare Board-Elemente umwandeln</string>
+    <string name="diagram_converting">Diagramm wird umgewandelt…</string>
+    <string name="diagram_converting_number">Diagramm %1$d von %2$d wird umgewandelt…</string>
+    <string name="diagram_inserting">Diagramm wird auf dem Board eingefügt…</string>
+    <string name="diagram_conversion_done">Umwandlung abgeschlossen</string>
     <string name="native_diagram_unavailable">Diagramm %1$d enthält keine passenden Inkboard-Daten für die verlustfreie Wiederherstellung.</string>
     <string name="native_diagram_features_unavailable">Diagramm %1$d lässt sich noch nicht vollständig in bearbeitbare Board-Elemente umwandeln.</string>
     <string name="native_diagram_export_failed">Die Inkboard-Daten für die Rückumwandlung konnten nicht erstellt werden.</string>

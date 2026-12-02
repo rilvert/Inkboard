@@ -2,16 +2,21 @@ package de.inkboard;
 
 import android.graphics.Color;
 import android.util.AtomicFile;
+import android.util.JsonReader;
+import android.util.JsonToken;
 import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -63,53 +68,116 @@ final class BoardStore {
     }
 
     State read() throws IOException, JSONException {
-        byte[] bytes;
-        try {
-            bytes = file.readFully();
+        try (JsonReader reader = new JsonReader(new InputStreamReader(file.openRead(), StandardCharsets.UTF_8))) {
+            return readState(reader);
+        } catch (IllegalStateException | NumberFormatException invalid) {
+            throw new JSONException("Invalid board: " + invalid.getMessage());
         } catch (FileNotFoundException missing) {
-            if (file.getBaseFile().exists()) {
-                throw missing;
-            }
+            if (file.getBaseFile().exists()) throw missing;
             return new State(new ArrayList<>(), 0, 0, 1);
         }
-        JSONObject root = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
-        JSONArray values = root.getJSONArray("items");
-        List<BoardItem> items = new ArrayList<>();
-        for (int i = 0; i < values.length(); i++) {
-            items.add(BoardItem.fromJson(values.getJSONObject(i)));
-        }
+    }
+
+    private static State readState(JsonReader reader) throws IOException, JSONException {
+        List<BoardItem> items = null;
         List<Layer> layers = new ArrayList<>();
-        JSONArray layerValues = root.optJSONArray("layers");
-        if (layerValues != null) {
-            for (int i = 0; i < layerValues.length(); i++) {
-                JSONObject value = layerValues.getJSONObject(i);
-                layers.add(new Layer(value.getString("id"), value.getString("name"),
-                        value.optBoolean("visible", true), value.optBoolean("locked", false)));
+        float centerX = Float.NaN, centerY = Float.NaN, zoom = Float.NaN;
+        int background = Color.WHITE;
+        reader.beginObject();
+        while (reader.hasNext()) {
+            switch (reader.nextName()) {
+                case "items":
+                    items = new ArrayList<>();
+                    reader.beginArray();
+                    while (reader.hasNext()) items.add(BoardItem.fromJson(readObject(reader)));
+                    reader.endArray();
+                    break;
+                case "layers":
+                    layers.clear();
+                    if (reader.peek() != JsonToken.BEGIN_ARRAY) {
+                        reader.skipValue();
+                        break;
+                    }
+                    reader.beginArray();
+                    while (reader.hasNext()) {
+                        JSONObject layer = readObject(reader);
+                        layers.add(new Layer(layer.getString("id"), layer.getString("name"),
+                                layer.optBoolean("visible", true), layer.optBoolean("locked")));
+                    }
+                    reader.endArray();
+                    break;
+                case "centerX": centerX = (float) reader.nextDouble(); break;
+                case "centerY": centerY = (float) reader.nextDouble(); break;
+                case "zoom": zoom = (float) reader.nextDouble(); break;
+                case "backgroundColor":
+                    if (reader.peek() == JsonToken.NUMBER || reader.peek() == JsonToken.STRING) {
+                        background = reader.nextInt();
+                    } else {
+                        reader.skipValue();
+                        background = Color.WHITE;
+                    }
+                    break;
+                default: reader.skipValue();
             }
         }
-        return new State(items, (float) root.getDouble("centerX"),
-                (float) root.getDouble("centerY"), (float) root.getDouble("zoom"),
-                layers, root.optInt("backgroundColor", Color.WHITE));
+        reader.endObject();
+        if (items == null || !Float.isFinite(centerX) || !Float.isFinite(centerY) || !Float.isFinite(zoom)) {
+            throw new JSONException("Invalid board");
+        }
+        return new State(items, centerX, centerY, zoom, layers, background);
+    }
+
+    private static JSONObject readObject(JsonReader reader) throws IOException, JSONException {
+        JSONObject value = new JSONObject();
+        reader.beginObject();
+        while (reader.hasNext()) value.put(reader.nextName(), readValue(reader));
+        reader.endObject();
+        return value;
+    }
+
+    private static Object readValue(JsonReader reader) throws IOException, JSONException {
+        switch (reader.peek()) {
+            case BEGIN_OBJECT: return readObject(reader);
+            case BEGIN_ARRAY:
+                JSONArray values = new JSONArray();
+                reader.beginArray();
+                while (reader.hasNext()) values.put(readValue(reader));
+                reader.endArray();
+                return values;
+            case STRING: return reader.nextString();
+            case NUMBER: return reader.nextDouble();
+            case BOOLEAN: return reader.nextBoolean();
+            case NULL:
+                reader.nextNull();
+                return JSONObject.NULL;
+            default: throw new JSONException("Invalid board value");
+        }
     }
 
     boolean write(State state) {
         FileOutputStream output = null;
         try {
-            JSONArray items = new JSONArray();
-            for (BoardItem item : state.items) {
-                items.put(item.toJson());
-            }
             JSONArray layers = new JSONArray();
             for (Layer layer : state.layers) {
                 layers.put(new JSONObject().put("id", layer.id).put("name", layer.name)
                         .put("visible", layer.visible).put("locked", layer.locked));
             }
             JSONObject root = new JSONObject()
-                    .put("items", items).put("centerX", state.centerX)
+                    .put("centerX", state.centerX)
                     .put("centerY", state.centerY).put("zoom", state.zoom)
                     .put("layers", layers).put("backgroundColor", state.backgroundColor);
             output = file.startWrite();
-            output.write(root.toString().getBytes(StandardCharsets.UTF_8));
+            BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(output, StandardCharsets.UTF_8));
+            writer.write("{\"items\":[");
+            boolean first = true;
+            for (BoardItem item : state.items) {
+                if (!first) writer.write(',');
+                first = false;
+                writer.write(item.toJson().toString());
+            }
+            writer.write("],");
+            writer.write(root.toString().substring(1));
+            writer.flush();
             file.finishWrite(output);
             return true;
         } catch (IOException | JSONException error) {

@@ -10,6 +10,7 @@ import android.graphics.Path;
 import android.graphics.PointF;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.RenderNode;
 import android.os.SystemClock;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
@@ -19,6 +20,7 @@ import android.view.ViewConfiguration;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -43,11 +45,12 @@ final class BoardView extends View {
     private enum Gesture { NONE, PAN, PINCH, DRAW, SHAPE, ERASE, MOVE, MINIMAP, CONNECT, ENDPOINT, BEND, LABEL,
         TOGGLE, AREA, MOVE_SELECTION, RESIZE, ROTATE, PLACE }
 
-    private static final float MIN_ZOOM = 0.15f;
+    private static final float MIN_ZOOM = 0.025f;
     private static final float MAX_ZOOM = 8f;
     private static final float GRID_STEP = 24;
     private static final float MIN_FRAME_SIZE = 48;
     private static final int HISTORY_LIMIT = 40;
+    private static final int INDIVIDUAL_SELECTION_OUTLINES = 100;
     private static final Connector.Port[] SIDES = {Connector.Port.TOP, Connector.Port.RIGHT,
             Connector.Port.BOTTOM, Connector.Port.LEFT};
 
@@ -63,6 +66,20 @@ final class BoardView extends View {
     private final Function<BoardItem, Bitmap> thumbnail;
     private final BoardOverview overview;
     private final Map<String, BoardItem> itemsById = new HashMap<>();
+    private final Map<String, Integer> itemPositions = new HashMap<>();
+    private final Map<String, List<BoardItem>> groups = new HashMap<>();
+    private final BoardSpatialIndex spatialIndex = new BoardSpatialIndex();
+    private final BitSet drawCandidates = new BitSet();
+    private final BitSet cacheCandidates = new BitSet();
+    private final RenderNode boardDrawing = new RenderNode("Inkboard overview");
+    private final RectF drawingBounds = new RectF();
+    private float drawingScale;
+    private final BitSet translatedCandidates = new BitSet();
+    private final BitSet queryCandidates = new BitSet();
+    private final BitSet jumpCandidates = new BitSet();
+    private final RectF queryBounds = new RectF();
+    private final RectF jumpBounds = new RectF();
+    private boolean indexDirty = true;
     private final Map<String, BoardItem> nodes = new HashMap<>();
     private final Set<String> lockedGroups = new HashSet<>();
     private final Map<BoardItem, BoardItem> connections = new IdentityHashMap<>();
@@ -80,11 +97,14 @@ final class BoardView extends View {
     private final Path preview = new Path();
     private final Path selectionOutline = new Path();
     private final RectF groupBounds = new RectF();
+    private final RectF committedSelectionBounds = new RectF();
+    private boolean selectionBoundsDirty = true;
     private final RectF snapBounds = new RectF();
     private final RectF snapCandidate = new RectF();
     private final BoardSnap alignment = new BoardSnap();
     private final Set<String> selectedIds = new LinkedHashSet<>();
     private final Map<String, BoardItem> selectionPreview = new HashMap<>();
+    private SelectionDrag selectionDrag;
     private final ArrayList<PointF> selectionPoints = new ArrayList<>();
     private final ArrayList<PointF> points = new ArrayList<>();
 
@@ -129,6 +149,27 @@ final class BoardView extends View {
     private Consumer<PointF> placement;
     private int resizeHandle;
 
+    private static final class SelectionDrag {
+        final Set<String> moved = new HashSet<>();
+        final Set<String> translated = new HashSet<>();
+        final BitSet rerouted = new BitSet();
+        final Set<String> snapExclusions;
+        final RectF snapBounds = new RectF();
+        final RectF fixedBounds = new RectF();
+        final RectF translatedBounds = new RectF();
+        float dx, dy;
+
+        SelectionDrag(Set<String> snapExclusions) {
+            this.snapExclusions = snapExclusions;
+        }
+
+        boolean active() { return dx != 0 || dy != 0; }
+
+        BoardItem display(BoardItem item) {
+            return item != null && active() && moved.contains(item.id) ? item.moved(dx, dy) : item;
+        }
+    }
+
     private final class EditState {
         final ArrayList<BoardItem> items;
         final ArrayList<BoardStore.Layer> layers = new ArrayList<>(BoardView.this.layers);
@@ -162,7 +203,7 @@ final class BoardView extends View {
         touchSlop = gestures.getScaledTouchSlop();
         doubleTapSlop = gestures.getScaledDoubleTapSlop();
         density = getResources().getDisplayMetrics().density;
-        overview = new BoardOverview(density, this::rendered);
+        overview = new BoardOverview(density, this::settled);
         items = new ArrayList<>(state.items.size());
         for (BoardItem item : state.items) items.add(identified(item));
         layers = new ArrayList<>(state.layers);
@@ -214,12 +255,14 @@ final class BoardView extends View {
     protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
         overview.layout(width, height);
+        boardDrawing.discardDisplayList();
     }
 
     @Override
     protected void onDetachedFromWindow() {
         stopLongPress();
         lastShapeTap = null;
+        boardDrawing.discardDisplayList();
         super.onDetachedFromWindow();
     }
 
@@ -281,7 +324,7 @@ final class BoardView extends View {
 
     void zoomBy(float factor) {
         zoom = clampZoom(zoom * factor);
-        changed();
+        viewportUpdated();
     }
 
     void fit() {
@@ -290,13 +333,10 @@ final class BoardView extends View {
             zoom = 1;
         } else {
             RectF all = new RectF();
-            for (BoardItem item : visibleItems) {
-                resolved(item).bounds(itemBounds);
-                all.union(itemBounds);
-            }
+            spatial().extent(all);
             focusBounds(all);
         }
-        changed();
+        viewportUpdated();
     }
 
     private void focusBounds(RectF bounds) {
@@ -328,7 +368,7 @@ final class BoardView extends View {
         cancelGesture();
         record(new ArrayList<>(items));
         boardBackground = color;
-        changed();
+        viewportUpdated();
     }
 
     List<BoardItem> searchableItems() { return new ArrayList<>(visibleItems); }
@@ -336,12 +376,12 @@ final class BoardView extends View {
     void focusItem(BoardItem item) {
         cancelGesture();
         BoardItem current = itemById(item.id);
-        if (current == null || !visibleItems.contains(current)) return;
-        resolved(current).bounds(itemBounds);
+        if (current == null || !isLayerVisible(current.layer)) return;
+        settled(current).bounds(itemBounds);
         focusBounds(itemBounds);
         clearSelection();
-        if (!isLayerLocked(current.layer)) selectSingleOrGroup(items.indexOf(current));
-        changed();
+        if (!isLayerLocked(current.layer)) selectSingleOrGroup(itemPositions.getOrDefault(current.id, -1));
+        viewportUpdated();
     }
 
     List<BoardStore.Layer> layers() { return new ArrayList<>(layers); }
@@ -702,10 +742,11 @@ final class BoardView extends View {
     }
 
     private List<BoardItem> selectionItems() {
-        Set<String> ids = currentSelection();
-        List<BoardItem> selection = new ArrayList<>();
+        if (selected >= 0) return Collections.singletonList(selectedItem());
+        if (selectedIds.isEmpty()) return Collections.emptyList();
+        List<BoardItem> selection = new ArrayList<>(selectedIds.size());
         for (BoardItem item : items) {
-            if (ids.contains(item.id)) selection.add(item);
+            if (selectedIds.contains(item.id)) selection.add(item);
         }
         return selection;
     }
@@ -801,6 +842,7 @@ final class BoardView extends View {
     }
 
     private void clearSelection() {
+        selectionBoundsDirty = true;
         selected = -1;
         selectedIds.clear();
     }
@@ -916,32 +958,58 @@ final class BoardView extends View {
         changed();
     }
 
-    void addNativeDiagrams(BoardItem document, List<BoardClipboard> diagrams) {
-        if (diagrams.isEmpty()) return;
-        cancelGesture();
-        float left = document.x + BoardItem.DOCUMENT_WIDTH + 32;
-        RectF bounds = new RectF();
-        for (BoardItem item : items) {
-            resolved(item).bounds(bounds);
-            left = Math.max(left, bounds.right + 32);
+    static final class DiagramPlacement {
+        private final List<BoardItem> existing;
+        private final BoardItem document;
+        private final String layer;
+        private final RectF firstBounds = new RectF();
+        private final List<BoardItem> additions = new ArrayList<>();
+
+        DiagramPlacement(List<BoardItem> existing, BoardItem document, String layer) {
+            this.existing = existing;
+            this.document = document;
+            this.layer = layer;
         }
+
+        void prepare(List<BoardClipboard> diagrams) {
+            float left = document.x + BoardItem.DOCUMENT_WIDTH + 32;
+            Map<String, BoardItem> nodes = new HashMap<>();
+            RectF bounds = new RectF();
+            for (BoardItem item : existing) if (item.canConnect()) nodes.put(item.id, item);
+            for (BoardItem item : existing) {
+                if (Thread.currentThread().isInterrupted()) return;
+                BoardItem geometry = item.isAttachedConnector()
+                        ? item.resolveArrow(nodes.get(item.from), nodes.get(item.to)) : item;
+                geometry.bounds(bounds);
+                left = Math.max(left, bounds.right + 32);
+            }
+            float top = document.y;
+            for (BoardClipboard diagram : diagrams) {
+                if (Thread.currentThread().isInterrupted()) return;
+                if (additions.isEmpty()) firstBounds.set(left, top, left + diagram.width(), top + diagram.height());
+                PointF center = new PointF(left + diagram.width() / 2, top + diagram.height() / 2);
+                for (BoardItem item : diagram.pasteAt(center, true)) additions.add(item.withLayer(layer));
+                top += diagram.height() + 32;
+            }
+        }
+    }
+
+    DiagramPlacement diagramPlacement(BoardItem document) {
+        return new DiagramPlacement(new ArrayList<>(items), document, activeLayer);
+    }
+
+    void addNativeDiagrams(DiagramPlacement placement) {
+        if (placement.additions.isEmpty()) return;
+        cancelGesture();
         record(new ArrayList<>(items));
         clearSelection();
-        float top = document.y;
-        for (BoardClipboard diagram : diagrams) {
-            PointF center = new PointF(left + diagram.width() / 2, top + diagram.height() / 2);
-            if (top == document.y) {
-                centerX = center.x;
-                centerY = center.y;
-            }
-            for (BoardItem item : diagram.pasteAt(center, true)) {
-                items.add(item.withLayer(activeLayer));
-                selectedIds.add(item.id);
-            }
-            top += diagram.height() + 32;
-        }
+        float previousZoom = zoom;
+        focusBounds(placement.firstBounds);
+        zoom = Math.min(zoom, previousZoom);
+        items.addAll(placement.additions);
+        for (BoardItem item : placement.additions) selectedIds.add(item.id);
         promoteSingleSelection();
-        changed();
+        indexAppended(placement.additions);
     }
 
     BoardItem document(String id) {
@@ -1187,9 +1255,18 @@ final class BoardView extends View {
         jumps.clear();
         frameMembers.clear();
         itemsById.clear();
+        itemPositions.clear();
+        groups.clear();
+        indexDirty = true;
+        selectionBoundsDirty = true;
+        overview.invalidateContent();
+        boardDrawing.discardDisplayList();
         visibleItems.clear();
-        for (BoardItem item : items) {
+        for (int position = 0; position < items.size(); position++) {
+            BoardItem item = items.get(position);
             itemsById.put(item.id, item);
+            itemPositions.put(item.id, position);
+            if (!item.group.isEmpty()) groups.computeIfAbsent(item.group, unused -> new ArrayList<>()).add(item);
             if (item.canConnect()) nodes.put(item.id, item);
             if (item.locked && !item.group.isEmpty()) lockedGroups.add(item.group);
             if (isLayerVisible(item.layer)) visibleItems.add(item);
@@ -1211,11 +1288,14 @@ final class BoardView extends View {
     private BoardItem node(String id) {
         BoardItem groupMove = selectionPreview.get(id);
         if (groupMove != null) return groupMove;
-        return moving != null && moving.canConnect() && moving.id.equals(id) ? moving : nodes.get(id);
+        if (moving != null && moving.canConnect() && moving.id.equals(id)) return moving;
+        BoardItem original = nodes.get(id);
+        return selectionDrag == null ? original : selectionDrag.display(original);
     }
 
     private BoardItem displayItem(BoardItem item) {
         if (moving != null && moving.id.equals(item.id)) return moving;
+        if (selectionDrag != null && selectionDrag.active()) return selectionDrag.display(item);
         return selectionPreview.getOrDefault(item.id, item);
     }
 
@@ -1225,13 +1305,18 @@ final class BoardView extends View {
         if (item.connector == null || item.from.isEmpty() && item.to.isEmpty()) return item;
         BoardItem first = node(item.from);
         BoardItem last = node(item.to);
-        if (item == shape || item == moving || !selectionPreview.isEmpty()
-                || moving != null && (first == moving || last == moving)) {
+        if (item == shape || item == moving || selectionPreview.containsKey(item.id)
+                || first != nodes.get(item.from) || last != nodes.get(item.to)) {
             return item.resolveArrow(first, last);
         }
+        return settled(item);
+    }
+
+    private BoardItem settled(BoardItem item) {
+        if (!item.isAttachedConnector()) return item;
         BoardItem cached = connections.get(item);
         if (cached == null) {
-            cached = item.resolveArrow(first, last);
+            cached = item.resolveArrow(nodes.get(item.from), nodes.get(item.to));
             connections.put(item, cached);
         }
         return cached;
@@ -1286,8 +1371,38 @@ final class BoardView extends View {
 
     private void addItem(BoardItem item) {
         record(new ArrayList<>(items));
-        items.add(identified(item.withLayer(activeLayer)));
-        changed();
+        BoardItem addition = identified(item.withLayer(activeLayer));
+        items.add(addition);
+        indexAppended(Collections.singletonList(addition));
+    }
+
+    private void indexAppended(List<BoardItem> additions) {
+        String topLayer = visibleItems.isEmpty() ? additions.get(0).layer
+                : visibleItems.get(visibleItems.size() - 1).layer;
+        for (BoardItem item : additions) {
+            if (item.kind == BoardItem.Kind.FRAME || !item.layer.equals(topLayer) || !isLayerVisible(item.layer)) {
+                changed();
+                return;
+            }
+        }
+        int position = items.size() - additions.size();
+        boolean newConnector = false;
+        for (BoardItem item : additions) {
+            itemPositions.put(item.id, position++);
+            itemsById.put(item.id, item);
+            if (item.canConnect()) nodes.put(item.id, item);
+            if (!item.group.isEmpty()) {
+                groups.computeIfAbsent(item.group, unused -> new ArrayList<>()).add(item);
+                if (item.locked) lockedGroups.add(item.group);
+            }
+            newConnector |= item.connector != null;
+        }
+        if (newConnector) jumps.clear();
+        frameMembers.clear();
+        visibleItems.addAll(additions);
+        if (!indexDirty) for (BoardItem item : additions) spatialIndex.append(settled(item));
+        boardDrawing.discardDisplayList();
+        viewportUpdated();
     }
 
     private static BoardItem identified(BoardItem item) {
@@ -1299,6 +1414,26 @@ final class BoardView extends View {
         rebuildNodes();
         invalidate();
         onEdit.run();
+    }
+
+    private void viewportUpdated() {
+        clearPortPreview();
+        invalidate();
+        onEdit.run();
+    }
+
+    private BoardSpatialIndex spatial() {
+        if (indexDirty) {
+            spatialIndex.rebuild(visibleItems, this::settled);
+            indexDirty = false;
+        }
+        return spatialIndex;
+    }
+
+    private BitSet nearby(float x, float y, float radius) {
+        queryBounds.set(x - radius, y - radius, x + radius, y + radius);
+        spatial().query(queryBounds, queryCandidates);
+        return queryCandidates;
     }
 
     private float scale() { return density * zoom; }
@@ -1327,19 +1462,62 @@ final class BoardView extends View {
         int documentPreviews = 0;
         groupBounds.setEmpty();
         BoardItem selectedItem = selectedItem();
-        for (int index = 0; index < visibleItems.size(); index++) {
+        boolean previewing = moving != null || !selectionPreview.isEmpty();
+        SelectionDrag drag = selectionDrag != null && selectionDrag.active() ? selectionDrag : null;
+        if (previewing) {
+            drawCandidates.clear();
+            drawCandidates.set(0, visibleItems.size());
+        } else {
+            spatial().query(visible, drawCandidates);
+            if (drag == null) {
+                if (selectionBoundsDirty) updateCommittedSelectionBounds();
+                groupBounds.set(committedSelectionBounds);
+            } else {
+                queryBounds.set(visible);
+                queryBounds.offset(-drag.dx, -drag.dy);
+                spatialIndex.query(queryBounds, translatedCandidates);
+                drawCandidates.or(translatedCandidates);
+                drawCandidates.or(drag.rerouted);
+                groupBounds.set(drag.translatedBounds);
+                if (!groupBounds.isEmpty()) groupBounds.offset(drag.dx, drag.dy);
+                groupBounds.union(drag.fixedBounds);
+            }
+        }
+        boolean individualOutlines = selectedIds.size() <= INDIVIDUAL_SELECTION_OUTLINES;
+        boolean cached = !previewing && drag == null && drawCachedOverview(canvas);
+        for (int index = drawCandidates.nextSetBit(0); index >= 0; index = drawCandidates.nextSetBit(index + 1)) {
             BoardItem original = visibleItems.get(index);
-            BoardItem item = rendered(original);
-            item.bounds(itemBounds);
-            if (isSelected(item)) groupBounds.union(itemBounds);
+            boolean outline = original == selectedItem && (original.connector == null || isMovementLocked(original))
+                    || individualOutlines && isSelected(original);
+            if (cached && !outline) continue;
+            boolean translate = drag != null && drag.translated.contains(original.id) && !usesJumps(original);
+            boolean reroute = drag != null && (drag.rerouted.get(index) || !translate && drag.moved.contains(original.id));
+            BoardItem item = previewing || reroute ? rendered(original) : settled(original);
+            if (previewing || reroute) {
+                item.bounds(itemBounds);
+                if (isSelected(item)) groupBounds.union(itemBounds);
+            } else {
+                itemBounds.set(spatialIndex.bounds(index));
+                if (translate) itemBounds.offset(drag.dx, drag.dy);
+            }
             if (RectF.intersects(itemBounds, visible)) {
                 Bitmap image = null;
                 if (showsThumbnail(item) && zoom >= 0.4f && documentPreviews < 12) {
                     image = thumbnail.apply(item);
                     documentPreviews++;
                 }
-                item.draw(canvas, paint, image, connectionJumps(index, item));
-                if ((original == selectedItem && (item.connector == null || isMovementLocked(item))) || isSelected(item)) {
+                if (!cached && (item.kind != BoardItem.Kind.TEXT || item.textStyle.size * scale() >= 3
+                        || original == selectedItem)) {
+                    if (translate) {
+                        canvas.save();
+                        canvas.translate(drag.dx, drag.dy);
+                        item.draw(canvas, paint, image, Collections.emptyList());
+                        canvas.restore();
+                    } else {
+                        item.draw(canvas, paint, image, connectionJumps(index, item));
+                    }
+                }
+                if (outline) {
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(1.5f / zoom);
                     paint.setColor(0xff606060);
@@ -1387,7 +1565,58 @@ final class BoardView extends View {
         }
         alignment.draw(canvas, paint, zoom);
         canvas.restore();
-        if (minimapVisible) overview.draw(canvas, visible, visibleItems);
+        if (minimapVisible) overview.draw(canvas, visible, visibleItems, spatial());
+    }
+
+    private boolean drawCachedOverview(Canvas canvas) {
+        if (!canvas.isHardwareAccelerated() || zoom >= 0.4f || drawCandidates.cardinality() < 300) return false;
+        float screenScale = scale();
+        if (!boardDrawing.hasDisplayList() || !drawingBounds.contains(visible)
+                || screenScale < drawingScale * 0.8f || screenScale > drawingScale * 1.25f) {
+            if ((long) getWidth() * getHeight() > 5_000_000L || getWidth() <= 0 || getHeight() <= 0) return false;
+            float padding = (long) getWidth() * getHeight() <= 2_800_000L ? 0.16f : 0;
+            queryBounds.set(visible);
+            queryBounds.inset(-visible.width() * padding, -visible.height() * padding);
+            int width = (int) Math.ceil(queryBounds.width() * screenScale);
+            int height = (int) Math.ceil(queryBounds.height() * screenScale);
+            if (width < 1 || height < 1 || width > 4096 || height > 4096) return false;
+            drawingBounds.set(queryBounds);
+            drawingScale = screenScale;
+            spatialIndex.query(drawingBounds, cacheCandidates);
+            boardDrawing.setPosition(0, 0, width, height);
+            boardDrawing.setUseCompositingLayer(true, null);
+            Canvas recording = boardDrawing.beginRecording();
+            try {
+                recording.scale(drawingScale, drawingScale);
+                recording.translate(-drawingBounds.left, -drawingBounds.top);
+                for (int index = cacheCandidates.nextSetBit(0); index >= 0;
+                        index = cacheCandidates.nextSetBit(index + 1)) {
+                    BoardItem item = settled(visibleItems.get(index));
+                    if (item.kind != BoardItem.Kind.TEXT || item.textStyle.size * drawingScale >= 3) {
+                        item.draw(recording, paint, null, connectionJumps(index, item));
+                    }
+                }
+            } finally {
+                boardDrawing.endRecording();
+            }
+        }
+        canvas.save();
+        canvas.translate(drawingBounds.left, drawingBounds.top);
+        canvas.scale(1 / drawingScale, 1 / drawingScale);
+        canvas.drawRenderNode(boardDrawing);
+        canvas.restore();
+        return true;
+    }
+
+    private void updateCommittedSelectionBounds() {
+        committedSelectionBounds.setEmpty();
+        for (String id : selectedIds) {
+            BoardItem selected = itemsById.get(id);
+            if (selected == null) continue;
+            settled(selected).bounds(itemBounds);
+            committedSelectionBounds.union(itemBounds);
+        }
+        selectionBoundsDirty = false;
     }
 
     void drawExport(Canvas canvas, RectF bounds) {
@@ -1424,10 +1653,20 @@ final class BoardView extends View {
 
     private List<ConnectorPath.Jump> connectionJumps(int index, BoardItem rendered) {
         if (!usesJumps(rendered)) return Collections.emptyList();
-        if (moving == null && selectionPreview.isEmpty() && jumps.containsKey(rendered)) return jumps.get(rendered);
+        boolean previewing = moving != null || !selectionPreview.isEmpty()
+                || selectionDrag != null && selectionDrag.active();
+        if (!previewing && jumps.containsKey(rendered)) return jumps.get(rendered);
         List<ConnectorPath.Jump> crossings = new ArrayList<>();
         float radius = Math.max(6, rendered.width + 3);
-        for (int other = 0; other < visibleItems.size(); other++) {
+        if (previewing) {
+            jumpCandidates.clear();
+            jumpCandidates.set(0, visibleItems.size());
+        } else {
+            rendered.connectorPath.bounds(jumpBounds);
+            jumpBounds.inset(-radius, -radius);
+            spatial().query(jumpBounds, jumpCandidates);
+        }
+        for (int other = jumpCandidates.nextSetBit(0); other >= 0; other = jumpCandidates.nextSetBit(other + 1)) {
             BoardItem item = rendered(visibleItems.get(other));
             if (index == other || item.connector == null || item.connector.route == Connector.Route.CURVED
                     || other > index && usesJumps(item)) continue;
@@ -1435,7 +1674,7 @@ final class BoardView extends View {
         }
         crossings.sort(Comparator.comparingInt((ConnectorPath.Jump jump) -> jump.segment)
                 .thenComparingDouble(jump -> jump.offset));
-        if (moving == null && selectionPreview.isEmpty()) jumps.put(rendered, crossings);
+        if (!previewing) jumps.put(rendered, crossings);
         return crossings;
     }
 
@@ -1891,23 +2130,22 @@ final class BoardView extends View {
     }
 
     private void addToSelection(BoardItem item) {
-        selectedIds.add(item.id);
-        if (item.group.isEmpty()) return;
-        for (BoardItem other : items) {
-            if (item.group.equals(other.group) && isLayerVisible(other.layer) && !isLayerLocked(other.layer)) {
-                selectedIds.add(other.id);
-            }
+        selectionBoundsDirty = true;
+        if (!selectedIds.add(item.id) || item.group.isEmpty()) return;
+        for (BoardItem other : groups.getOrDefault(item.group, Collections.emptyList())) {
+            if (isLayerVisible(other.layer) && !isLayerLocked(other.layer)) selectedIds.add(other.id);
         }
     }
 
     private void toggleSelection(BoardItem item) {
+        selectionBoundsDirty = true;
         if (!isSelected(item)) {
             addToSelection(item);
         } else if (item.group.isEmpty()) {
             selectedIds.remove(item.id);
         } else {
-            for (BoardItem other : items) {
-                if (item.group.equals(other.group)) selectedIds.remove(other.id);
+            for (BoardItem other : groups.getOrDefault(item.group, Collections.emptyList())) {
+                selectedIds.remove(other.id);
             }
         }
     }
@@ -1927,12 +2165,13 @@ final class BoardView extends View {
     }
 
     private int findItem(float x, float y, float radius) {
-        for (int i = visibleItems.size() - 1; i >= 0; i--) {
+        BitSet candidates = nearby(x, y, radius);
+        for (int i = candidates.length() - 1; i >= 0; i = candidates.previousSetBit(i - 1)) {
             BoardItem original = visibleItems.get(i);
             if (isLayerLocked(original.layer) || (gesture == Gesture.ERASE && isMovementLocked(original))) continue;
             BoardItem item = resolved(original);
             if (item.hit(x, y, radius) || tool == Tool.SELECT && item.hitsShapeLabel(x, y)) {
-                return items.indexOf(original);
+                return itemPositions.getOrDefault(original.id, -1);
             }
         }
         return -1;
@@ -1942,7 +2181,8 @@ final class BoardView extends View {
         PointF point = new PointF(x, y);
         BoardItem inside = null;
         float insideArea = Float.POSITIVE_INFINITY;
-        for (int i = visibleItems.size() - 1; i >= 0; i--) {
+        BitSet candidates = nearby(x, y, Math.max(radius, 21 / zoom));
+        for (int i = candidates.length() - 1; i >= 0; i = candidates.previousSetBit(i - 1)) {
             BoardItem item = visibleItems.get(i);
             if (!item.canConnect()) continue;
             if (item.hit(x, y, radius) || item.hitsShapeLabel(x, y)) return item;
@@ -2115,38 +2355,61 @@ final class BoardView extends View {
     }
 
     private void previewSelectionMove(float dx, float dy) {
-        Map<String, PointF> offsets = new HashMap<>();
         alignment.clear();
-        if (dx != 0 || dy != 0) {
-            PointF offset = new PointF(dx, dy);
-            snapBounds.setEmpty();
-            boolean hasBounds = false;
-            for (BoardItem item : items) {
-                if (!isSelected(item) || isMovementLocked(item)) continue;
-                offsets.put(item.id, offset);
-                if ((snappingEnabled || gridSnapping) && !item.isAttachedConnector()) {
-                    item.alignmentBounds(snapCandidate);
-                    if (hasBounds) {
-                        snapBounds.union(snapCandidate.left, snapCandidate.top);
-                        snapBounds.union(snapCandidate.right, snapCandidate.bottom);
-                    } else {
-                        snapBounds.set(snapCandidate);
-                        hasBounds = true;
-                    }
-                }
-            }
-            if (hasBounds && gridSnapping) {
-                offset.set(gridCoordinate(snapBounds.left + dx) - snapBounds.left,
-                        gridCoordinate(snapBounds.top + dy) - snapBounds.top);
-            } else if (hasBounds) {
+        if (selectionDrag == null) selectionDrag = beginSelectionDrag();
+        SelectionDrag drag = selectionDrag;
+        if ((dx != 0 || dy != 0) && !drag.snapBounds.isEmpty()) {
+            if (gridSnapping) {
+                dx = gridCoordinate(drag.snapBounds.left + dx) - drag.snapBounds.left;
+                dy = gridCoordinate(drag.snapBounds.top + dy) - drag.snapBounds.top;
+            } else if (snappingEnabled) {
+                snapBounds.set(drag.snapBounds);
                 snapBounds.offset(dx, dy);
                 alignment.begin(snapBounds);
-                considerSnapTargets(idsWithFrameContents(selectedIds));
-                offset.offset(alignment.dx(), alignment.dy());
+                considerSnapTargets(drag.snapExclusions);
+                dx += alignment.dx();
+                dy += alignment.dy();
             }
-            if (offset.x == 0 && offset.y == 0) offsets.clear();
         }
-        previewMovements(withFrameOffsets(offsets));
+        drag.dx = dx;
+        drag.dy = dy;
+    }
+
+    private SelectionDrag beginSelectionDrag() {
+        Map<String, PointF> offsets = new HashMap<>();
+        PointF offset = new PointF();
+        SelectionDrag drag = new SelectionDrag(idsWithFrameContents(selectedIds));
+        for (String id : selectedIds) {
+            BoardItem item = itemsById.get(id);
+            if (item == null || isMovementLocked(item)) continue;
+            offsets.put(id, offset);
+            if (!item.isAttachedConnector()) {
+                item.alignmentBounds(snapCandidate);
+                drag.snapBounds.union(snapCandidate);
+            }
+        }
+        for (String id : withFrameOffsets(offsets).keySet()) {
+            BoardItem item = itemsById.get(id);
+            if (item != null && !isMovementLocked(item)) drag.moved.add(id);
+        }
+        for (BoardItem item : items) {
+            if (item.isAttachedConnector() && drag.moved.contains(item.from) && drag.moved.contains(item.to)
+                    && !isMovementLocked(item)) drag.moved.add(item.id);
+        }
+        for (int index = 0; index < visibleItems.size(); index++) {
+            BoardItem item = visibleItems.get(index);
+            boolean fromMoves = drag.moved.contains(item.from);
+            boolean toMoves = drag.moved.contains(item.to);
+            boolean itemMoves = drag.moved.contains(item.id);
+            boolean rigid = itemMoves && (item.from.isEmpty() || fromMoves) && (item.to.isEmpty() || toMoves);
+            if (rigid) drag.translated.add(item.id);
+            if (item.isAttachedConnector() && !rigid && (itemMoves || fromMoves || toMoves)) drag.rerouted.set(index);
+            if (isSelected(item)) {
+                settled(item).bounds(itemBounds);
+                (rigid ? drag.translatedBounds : drag.fixedBounds).union(itemBounds);
+            }
+        }
+        return drag;
     }
 
     private Map<String, PointF> withFrameOffsets(Map<String, PointF> offsets) {
@@ -2162,14 +2425,13 @@ final class BoardView extends View {
 
     private void considerSnapTargets(Set<String> excluded) {
         float tolerance = 8 / zoom;
-        float left = worldX(0), right = worldX(getWidth()), top = worldY(0), bottom = worldY(getHeight());
-        for (BoardItem item : visibleItems) {
+        queryBounds.set(worldX(0), worldY(0), worldX(getWidth()), worldY(getHeight()));
+        spatial().query(queryBounds, queryCandidates);
+        for (int i = queryCandidates.nextSetBit(0); i >= 0; i = queryCandidates.nextSetBit(i + 1)) {
+            BoardItem item = visibleItems.get(i);
             if ((!item.canConnect() && item.kind != BoardItem.Kind.FRAME) || excluded.contains(item.id)) continue;
             item.alignmentBounds(snapCandidate);
-            if (snapCandidate.right >= left && snapCandidate.left <= right
-                    && snapCandidate.bottom >= top && snapCandidate.top <= bottom) {
-                alignment.consider(snapCandidate, tolerance);
-            }
+            if (RectF.intersects(snapCandidate, queryBounds)) alignment.consider(snapCandidate, tolerance);
         }
     }
 
@@ -2190,10 +2452,11 @@ final class BoardView extends View {
     }
 
     private void commitSelectionMovement() {
-        if (selectionPreview.isEmpty()) return;
+        if (selectionPreview.isEmpty() && (selectionDrag == null || !selectionDrag.active())) return;
         record(new ArrayList<>(items));
         for (int i = 0; i < items.size(); i++) items.set(i, displayItem(items.get(i)));
         selectionPreview.clear();
+        selectionDrag = null;
         changed();
     }
 
@@ -2210,11 +2473,12 @@ final class BoardView extends View {
         } else {
             area = SelectionArea.rectangle(startX, startY, selectionX, selectionY);
         }
-        for (BoardItem item : visibleItems) {
-            if (isLayerLocked(item.layer)) continue;
-            BoardItem geometry = resolved(item);
-            geometry.bounds(itemBounds);
-            if (geometry.intersects(area, itemBounds)) addToSelection(item);
+        area.bounds(queryBounds);
+        spatial().query(queryBounds, queryCandidates);
+        for (int i = queryCandidates.nextSetBit(0); i >= 0; i = queryCandidates.nextSetBit(i + 1)) {
+            BoardItem item = visibleItems.get(i);
+            if (!isLayerLocked(item.layer) && !isSelected(item)
+                    && settled(item).intersects(area, spatialIndex.bounds(i))) addToSelection(item);
         }
     }
 
@@ -2464,7 +2728,7 @@ final class BoardView extends View {
             toggleSelection(items.get(toggleIndex));
         } else if (gesture == Gesture.AREA) {
             finishAreaSelection();
-        } else if (!selectionPreview.isEmpty()) {
+        } else if (!selectionPreview.isEmpty() || selectionDrag != null && selectionDrag.active()) {
             commitSelectionMovement();
         } else if (gesture == Gesture.DRAW) {
             addItem(BoardItem.ink(points, drawingWidth(), drawingColor()));
@@ -2487,7 +2751,7 @@ final class BoardView extends View {
         } else if (gesture == Gesture.BEND) {
             tapBend();
         } else if (viewportChanged) {
-            changed();
+            viewportUpdated();
         }
         clearPreview(false);
         resetGesture();
@@ -2518,9 +2782,7 @@ final class BoardView extends View {
             return;
         }
         clearPreview(true);
-        if (viewportChanged) {
-            changed();
-        }
+        if (viewportChanged) viewportUpdated();
         resetGesture();
     }
 
@@ -2539,6 +2801,7 @@ final class BoardView extends View {
         draggedLabel = -1;
         moving = null;
         selectionPreview.clear();
+        selectionDrag = null;
         selectionPoints.clear();
         selectionDragged = false;
         toggleIndex = -1;
@@ -2579,11 +2842,17 @@ final class BoardView extends View {
         RectF dirty = new RectF();
         Set<BoardItem> erased = new HashSet<>();
         Set<String> erasedNodes = new HashSet<>();
-        for (BoardItem item : visibleItems) {
+        queryBounds.set(worldPoints.get(0).x, worldPoints.get(0).y, worldPoints.get(0).x, worldPoints.get(0).y);
+        for (PointF point : worldPoints) queryBounds.union(point.x, point.y);
+        float radius = 12 / zoom;
+        queryBounds.inset(-radius, -radius);
+        spatial().query(queryBounds, queryCandidates);
+        for (int i = queryCandidates.nextSetBit(0); i >= 0; i = queryCandidates.nextSetBit(i + 1)) {
+            BoardItem item = visibleItems.get(i);
             if (isMovementLocked(item)) continue;
-            BoardItem geometry = resolved(item);
+            BoardItem geometry = settled(item);
             for (PointF point : worldPoints) {
-                if (geometry.hit(point.x, point.y, 12 / zoom)) {
+                if (geometry.hit(point.x, point.y, radius)) {
                     erased.add(item);
                     if (item.canConnect()) erasedNodes.add(item.id);
                     break;

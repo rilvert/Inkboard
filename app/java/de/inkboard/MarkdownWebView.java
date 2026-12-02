@@ -10,7 +10,9 @@ import android.webkit.ValueCallback;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import org.json.JSONException;
 import org.json.JSONObject;
+import org.json.JSONTokener;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -38,6 +40,8 @@ final class MarkdownWebView extends WebView {
         this.thumbnail = thumbnail;
         setBackgroundColor(android.graphics.Color.WHITE);
         getSettings().setJavaScriptEnabled(true);
+        getSettings().setBuiltInZoomControls(!thumbnail);
+        getSettings().setDisplayZoomControls(false);
         getSettings().setAllowFileAccess(false);
         getSettings().setAllowContentAccess(false);
         getSettings().setSupportMultipleWindows(false);
@@ -136,6 +140,33 @@ final class MarkdownWebView extends WebView {
         evaluateJavascript("window.inkboard?.selectedDiagrams(" + nativeElements + ")", result);
     }
 
+    void beginDiagramTransfer(ValueCallback<String> result) {
+        evaluateJavascript("window.inkboard?.beginDiagramTransfer()", result);
+    }
+
+    void prepareDiagramTransfer(int index, ValueCallback<String> result) {
+        evaluateJavascript("window.inkboard?.prepareDiagramTransfer(" + index + ")", result);
+    }
+
+    void readDiagramTransfer(int offset, int length, ValueCallback<String> result) {
+        evaluateJavascript("window.inkboard?.readDiagramTransfer(" + offset + "," + length + ")", value -> {
+            String chunk = null;
+            if (value != null) {
+                try {
+                    Object decoded = new JSONTokener(value).nextValue();
+                    if (decoded instanceof String) chunk = (String) decoded;
+                } catch (JSONException invalid) {
+                    android.util.Log.w("Inkboard", "Invalid Mermaid transfer chunk", invalid);
+                }
+            }
+            result.onReceiveValue(chunk);
+        });
+    }
+
+    void endDiagramTransfer() {
+        if (!disposed) evaluateJavascript("window.inkboard?.endDiagramTransfer()", null);
+    }
+
     void endDiagramSelection() {
         evaluateJavascript("window.inkboard?.endDiagramSelection()", null);
     }
@@ -147,7 +178,11 @@ final class MarkdownWebView extends WebView {
         evaluateJavascript("window.inkboard?.open(" + JSONObject.quote(document) + ","
                 + JSONObject.quote(locale.getLanguage()) + "," + JSONObject.quote(error) + ","
                 + thumbnail + "," + JSONObject.quote(mode) + "," + mermaid + ","
-                + revision + "," + sourceLine + ")", null);
+                + revision + "," + sourceLine + ",{actualSize:"
+                + JSONObject.quote(getContext().getString(R.string.diagram_actual_size)) + ",fit:"
+                + JSONObject.quote(getContext().getString(R.string.diagram_fit_width)) + ",in:"
+                + JSONObject.quote(getContext().getString(R.string.diagram_zoom_in)) + ",out:"
+                + JSONObject.quote(getContext().getString(R.string.diagram_zoom_out)) + "})", null);
     }
 
     void dispose() {

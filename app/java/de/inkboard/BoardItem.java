@@ -31,7 +31,7 @@ final class BoardItem {
     enum Kind {
         INK, RECTANGLE, ELLIPSE, LINE, NOTE, DIAMOND, ARROW, MARKDOWN,
         ROUNDED_RECTANGLE, STADIUM, PARALLELOGRAM, HEXAGON, CYLINDER, SUBROUTINE,
-        TEXT, STICKY, CARD, FRAME, TABLE, MIND_MAP, KANBAN, TIMELINE, IMAGE, PDF
+        TEXT, STICKY, CARD, FRAME, TABLE, MIND_MAP, KANBAN, TIMELINE, IMAGE, PDF, VECTOR
     }
 
     static final int DOCUMENT_WIDTH = 320;
@@ -74,6 +74,7 @@ final class BoardItem {
     private final RectF localBounds;
     private final float rotationCos, rotationSin;
     private final Path path;
+    private final BoardVector vector;
     private final StaticLayout noteLayout;
     private final StaticLayout titleLayout;
     private final BoardStructure structure;
@@ -154,9 +155,8 @@ final class BoardItem {
     }
 
     BoardItem withIdentity() {
-        return new BoardItem(kind, x, y, endX, endY, width, points, text,
-                UUID.randomUUID().toString(), from, to, title, connector, group, locked, strokeColor, textStyle,
-                fillColor, layer, attachmentPage, cardDetails, rotation);
+        return new BoardItem(this, 0, 0, group, locked, fillColor, layer, rotation,
+                UUID.randomUUID().toString(), from, to);
     }
 
     BoardItem withShape(Kind replacement) {
@@ -175,10 +175,7 @@ final class BoardItem {
     }
 
     BoardItem pasted(String newId, String newGroup, String newFrom, String newTo, float dx, float dy) {
-        Connector style = connector == null ? null : connector.moved(dx, dy);
-        return new BoardItem(kind, x + dx, y + dy, endX, endY, width, points, text,
-                newId, newFrom, newTo, title, style, newGroup, false, strokeColor, textStyle, fillColor,
-                layer, attachmentPage, cardDetails, rotation);
+        return new BoardItem(this, dx, dy, newGroup, false, fillColor, layer, rotation, newId, newFrom, newTo);
     }
 
     BoardItem withText(String value) {
@@ -406,6 +403,25 @@ final class BoardItem {
         return content(Kind.TEXT, x, y, TEXT_WIDTH, 0, text, "", format, Color.TRANSPARENT);
     }
 
+    static BoardItem diagramLabel(float x, float baseline, float width, String text,
+                                  BoardTextStyle format, float angle) {
+        TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+        paint.setTextSize(format.size);
+        paint.setTypeface(format.typeface());
+        float layoutWidth = Math.max(width, (float) Math.ceil(paint.measureText(text)) + 2);
+        BoardItem label = content(Kind.TEXT, x, baseline, layoutWidth, 0, text, "", format, Color.TRANSPARENT);
+        float offset = label.noteLayout.getLineBaseline(0);
+        label = label.moved(0, -offset).rotated(angle);
+        PointF origin = label.rotatedPoint(new PointF(x, baseline));
+        return label.moved(x - origin.x, baseline - origin.y);
+    }
+
+    static BoardItem vector(float x, float y, float width, float height, float strokeWidth,
+                            int stroke, int fill, float[] path, String group) {
+        return new BoardItem(Kind.VECTOR, x, y, width, height, strokeWidth, path, "",
+                UUID.randomUUID().toString(), "", "", "", null, group, false, stroke, LABEL_TEXT, fill);
+    }
+
     static BoardItem sticky(float x, float y, String text, BoardTextStyle format,
                             int color, boolean rectangular) {
         return content(Kind.STICKY, x, y, rectangular ? STICKY_RECT_WIDTH : STICKY_SIZE,
@@ -578,6 +594,7 @@ final class BoardItem {
                 ? style == null ? Connector.legacy(kind == Kind.ARROW, text) : style : null;
         connectorPath = connector == null ? null : ConnectorPath.create(x, y, x + endX, y + endY, connector);
         structure = BoardStructure.supports(kind) ? BoardStructure.parse(kind, text) : null;
+        vector = kind == Kind.VECTOR ? new BoardVector(points, endX, endY, width) : null;
         titleLayout = kind == Kind.CARD
                 ? layout(title, textWidth(endX, 2 * NOTE_PADDING), CARD_TITLE, 2) : null;
         if (kind == Kind.INK) {
@@ -585,6 +602,10 @@ final class BoardItem {
             trace(path, points);
             localBounds = new RectF();
             path.computeBounds(localBounds, true);
+            noteLayout = null;
+        } else if (kind == Kind.VECTOR) {
+            localBounds = new RectF(0, 0, endX, endY);
+            path = null;
             noteLayout = null;
         } else if (kind == Kind.NOTE) {
             float noteWidth = endX > 0 ? endX : NOTE_WIDTH;
@@ -759,6 +780,11 @@ final class BoardItem {
 
     private BoardItem(BoardItem original, float dx, float dy, String group, boolean locked, int fillColor,
                       String layer, float rotation) {
+        this(original, dx, dy, group, locked, fillColor, layer, rotation, original.id, original.from, original.to);
+    }
+
+    private BoardItem(BoardItem original, float dx, float dy, String group, boolean locked, int fillColor,
+                      String layer, float rotation, String id, String from, String to) {
         kind = original.kind;
         x = original.x + dx;
         y = original.y + dy;
@@ -766,9 +792,9 @@ final class BoardItem {
         endY = original.endY;
         width = original.width;
         text = original.text;
-        id = original.id;
-        from = original.from;
-        to = original.to;
+        this.id = id;
+        this.from = from;
+        this.to = to;
         title = original.title;
         this.group = group;
         this.layer = layer;
@@ -785,6 +811,7 @@ final class BoardItem {
         points = original.points;
         localBounds = original.localBounds;
         path = original.path;
+        vector = original.vector;
         noteLayout = original.noteLayout;
         titleLayout = original.titleLayout;
         structure = original.structure;
@@ -811,7 +838,7 @@ final class BoardItem {
 
     boolean canFill() {
         return isNode() || kind == Kind.NOTE || kind == Kind.STICKY || kind == Kind.CARD
-                || kind == Kind.TEXT || kind == Kind.FRAME;
+                || kind == Kind.TEXT || kind == Kind.FRAME || kind == Kind.VECTOR;
     }
 
     BoardItem withFill(int color) {
@@ -819,7 +846,7 @@ final class BoardItem {
     }
 
     boolean canStroke() {
-        return isNode() || kind == Kind.INK || connector != null || kind == Kind.FRAME;
+        return isNode() || kind == Kind.INK || connector != null || kind == Kind.FRAME || kind == Kind.VECTOR;
     }
 
     BoardItem withStroke(int color, float thickness) {
@@ -831,7 +858,7 @@ final class BoardItem {
 
     boolean canResize() {
         return isNode() || kind == Kind.NOTE || kind == Kind.TEXT || kind == Kind.STICKY
-                || kind == Kind.CARD || kind == Kind.FRAME || isAttachment();
+                || kind == Kind.CARD || kind == Kind.FRAME || kind == Kind.VECTOR || isAttachment();
     }
 
     boolean canRotate() {
@@ -866,6 +893,7 @@ final class BoardItem {
             case NOTE:
             case STICKY: return 56;
             case FRAME: return 48;
+            case VECTOR: return 1;
             default: return 24;
         }
     }
@@ -875,6 +903,7 @@ final class BoardItem {
             case CARD: return 70;
             case STICKY: return 56;
             case FRAME: return 48;
+            case VECTOR: return 1;
             default: return 24;
         }
     }
@@ -930,6 +959,16 @@ final class BoardItem {
             for (int i = 2; i < points.length; i += 2) {
                 if (area.intersectsSegment(x + points[i - 2], y + points[i - 1],
                         x + points[i], y + points[i + 1])) return true;
+            }
+            return false;
+        }
+        if (vector != null && Color.alpha(fillColor) == 0) {
+            float[] outline = vector.outline();
+            for (int i = 3; i < outline.length; i += 3) {
+                if (outline[i] != outline[i - 3] && area.intersectsSegment(
+                        x + outline[i - 2], y + outline[i - 1], x + outline[i + 1], y + outline[i + 2])) {
+                    return true;
+                }
             }
             return false;
         }
@@ -1027,6 +1066,8 @@ final class BoardItem {
             drawCard(canvas, paint);
         } else if (kind == Kind.FRAME) {
             drawFrame(canvas, paint);
+        } else if (vector != null) {
+            vector.draw(canvas, paint, fillColor, strokeColor);
         } else if (isAttachment()) {
             drawAttachment(canvas, paint, thumbnail);
         } else if (structure != null) {
@@ -1455,6 +1496,16 @@ final class BoardItem {
                     return outer <= 1;
                 }
                 return outer <= 1 && Math.hypot(ox / (rx - margin), oy / (ry - margin)) >= 1;
+            case VECTOR:
+                if (Color.alpha(fillColor) != 0 && vector.contains(px, py)) return true;
+                float[] outline = vector.outline();
+                for (int i = 3; i < outline.length; i += 3) {
+                    if (outline[i] != outline[i - 3] && nearSegment(px, py,
+                            outline[i - 2], outline[i - 1], outline[i + 1], outline[i + 2], margin)) {
+                        return true;
+                    }
+                }
+                return false;
             case INK:
                 if (points.length == 2) {
                     return Math.hypot(px, py) <= margin;
@@ -1515,14 +1566,18 @@ final class BoardItem {
     static BoardItem fromJson(JSONObject source) throws JSONException {
         Kind kind = Kind.valueOf(source.getString("kind"));
         float[] points = null;
-        if (kind == Kind.INK) {
+        if (kind == Kind.INK || kind == Kind.VECTOR) {
             JSONArray values = source.getJSONArray("points");
-            if (values.length() < 2 || values.length() % 2 != 0) {
+            if (kind == Kind.INK && (values.length() < 2 || values.length() % 2 != 0)
+                    || kind == Kind.VECTOR && values.length() > 500000) {
                 throw new JSONException("Invalid stroke");
             }
             points = new float[values.length()];
             for (int i = 0; i < points.length; i++) {
                 points[i] = (float) values.getDouble(i);
+            }
+            if (kind == Kind.VECTOR && !BoardVector.valid(points)) {
+                throw new JSONException("Invalid vector path");
             }
         }
         String id = source.optString("id");

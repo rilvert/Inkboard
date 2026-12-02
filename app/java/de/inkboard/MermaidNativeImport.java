@@ -12,6 +12,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 final class MermaidNativeImport {
     private static final float LAYOUT_SCALE = 1.25f;
@@ -66,10 +67,62 @@ final class MermaidNativeImport {
                 : item.resolveArrow(byId.get(item.from), byId.get(item.to)));
     }
 
+    static BoardClipboard drawing(JSONObject drawing) throws JSONException {
+        if (drawing == null) return null;
+        JSONArray elements = drawing.getJSONArray("items");
+        if (elements.length() == 0 || elements.length() > 12000) return null;
+        List<BoardItem> items = new ArrayList<>();
+        Set<String> selected = new HashSet<>();
+        Map<Integer, String> groups = new HashMap<>();
+        int coordinateBudget = 500000;
+        for (int i = 0; i < elements.length(); i++) {
+            JSONObject element = elements.getJSONObject(i);
+            float x = coordinate(element, "x");
+            float y = coordinate(element, "y");
+            float width = coordinate(element, "w");
+            if (width <= 0) return null;
+            BoardItem item;
+            switch (element.getString("type")) {
+                case "text":
+                    String label = element.getString("value");
+                    if (label.isEmpty() || label.length() > 20000) return null;
+                    BoardTextStyle style = new BoardTextStyle(Math.round(coordinate(element, "size")),
+                            element.getInt("flags"), element.getInt("fill"), BoardTextStyle.Alignment.LEFT,
+                            BoardTextStyle.Font.valueOf(element.getString("font")));
+                    item = BoardItem.diagramLabel(x, y, width, label, style, coordinateValue(element, "angle"));
+                    break;
+                case "path":
+                    float height = coordinate(element, "h");
+                    float strokeWidth = coordinate(element, "width");
+                    JSONArray encoded = element.getJSONArray("points");
+                    coordinateBudget -= encoded.length();
+                    if (height <= 0 || strokeWidth < 0 || coordinateBudget < 0) return null;
+                    float[] path = new float[encoded.length()];
+                    for (int j = 0; j < path.length; j++) path[j] = (float) encoded.getDouble(j);
+                    if (!BoardVector.valid(path)) return null;
+                    int group = element.optInt("group");
+                    String groupId = group < 1 ? "" : groups.computeIfAbsent(group,
+                            ignored -> UUID.randomUUID().toString());
+                    BoardVector.scaleDashes(path, LAYOUT_SCALE);
+                    item = BoardItem.vector(x, y, width, height, strokeWidth, element.getInt("stroke"),
+                            element.getInt("fill"), path, groupId);
+                    break;
+                default: return null;
+            }
+            items.add(item);
+            selected.add(item.id);
+        }
+        return new BoardClipboard(items, selected, item -> item);
+    }
+
     private static float coordinate(JSONObject data, String key) throws JSONException {
+        return coordinateValue(data, key) * LAYOUT_SCALE;
+    }
+
+    private static float coordinateValue(JSONObject data, String key) throws JSONException {
         double value = data.getDouble(key);
         if (!Double.isFinite(value) || Math.abs(value) > 1_000_000) throw new JSONException("Invalid diagram geometry");
-        return (float) value * LAYOUT_SCALE;
+        return (float) value;
     }
 
     private static boolean offAxis(PointF start, PointF end, PointF bend) {

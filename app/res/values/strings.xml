@@ -37,6 +37,10 @@
     <string name="source_and_preview">Source and preview</string>
     <string name="preview_only">Preview only</string>
     <string name="import_failed">Could not import the file. Choose a Markdown or Mermaid file up to 1 MB.</string>
+    <string name="diagram_actual_size">Actual size</string>
+    <string name="diagram_fit_width">Fit width</string>
+    <string name="diagram_zoom_in">Zoom in</string>
+    <string name="diagram_zoom_out">Zoom out</string>
     <string name="diagram_error">Could not render the Mermaid diagram.</string>
     <string name="minimap">Minimap</string>
     <string name="connection_style">Connection settings</string>
@@ -174,6 +178,10 @@
     <string name="cylinder">Database cylinder</string>
     <string name="subroutine">Subroutine</string>
     <string name="restore_native_diagrams">Convert to editable board elements</string>
+    <string name="diagram_converting">Converting diagram…</string>
+    <string name="diagram_converting_number">Converting diagram %1$d of %2$d…</string>
+    <string name="diagram_inserting">Adding diagram to the board…</string>
+    <string name="diagram_conversion_done">Conversion complete</string>
     <string name="native_diagram_unavailable">Diagram %1$d has no matching Inkboard data for lossless restoration.</string>
     <string name="native_diagram_features_unavailable">Diagram %1$d cannot yet be fully converted to editable board elements.</string>
     <string name="native_diagram_export_failed">Could not prepare the Inkboard round-trip data.</string>

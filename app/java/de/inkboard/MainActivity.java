@@ -44,6 +44,7 @@ import android.widget.ArrayAdapter;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ProgressBar;
 import android.widget.GridLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
@@ -111,12 +112,14 @@ public final class MainActivity extends Activity {
     private static final ExecutorService STORAGE = Executors.newSingleThreadExecutor();
     private static final ExecutorService HANDWRITING = Executors.newSingleThreadExecutor();
     private static final ExecutorService MEDIA = Executors.newSingleThreadExecutor();
+    private static final ExecutorService DIAGRAMS = Executors.newSingleThreadExecutor();
 
     private final EnumMap<BoardView.Tool, ImageButton> tools = new EnumMap<>(BoardView.Tool.class);
     private final boolean booxDevice = BooxPen.isBoox();
     private FrameLayout frame;
     private BoardView board;
     private AlertDialog sketchDialog;
+    private DiagramConversion diagramConversion;
     private ProjectStore projects;
     private ProjectStore.Project project;
     private BoardStore store;
@@ -212,7 +215,11 @@ public final class MainActivity extends Activity {
     private View savingOverlay;
     private int projectRequest;
     private int penWidth, penColorChoice;
-    private int saveGeneration;
+    private volatile int saveGeneration;
+    private long autosaveSince;
+    private final Runnable autosave = () -> {
+        if (board != null && dirtyBoard) queueSave(false, null);
+    };
 
     @Override
     protected void attachBaseContext(Context base) {
@@ -624,6 +631,8 @@ public final class MainActivity extends Activity {
     }
 
     private void closeBoard() {
+        frame.removeCallbacks(autosave);
+        autosaveSince = 0;
         if (booxPen != null) booxPen.stop();
         booxPen = null;
         if (thumbnails != null) thumbnails.close();
@@ -1459,9 +1468,9 @@ public final class MainActivity extends Activity {
     }
 
     private void updateSelectionDimensions() {
-        List<BoardItem> selected = board.selectedItems();
-        dimensions.setVisibility(showDimensions && !selected.isEmpty() ? View.VISIBLE : View.GONE);
+        dimensions.setVisibility(showDimensions && board.hasSelection() ? View.VISIBLE : View.GONE);
         if (dimensions.getVisibility() != View.VISIBLE) return;
+        List<BoardItem> selected = board.selectedItems();
         RectF total = new RectF();
         RectF next = new RectF();
         boolean first = true;
@@ -1849,16 +1858,23 @@ public final class MainActivity extends Activity {
 
     private void boardChanged() {
         dirtyBoard = true;
-        queueSave(false, null);
+        saveGeneration++;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (autosaveSince == 0) autosaveSince = now;
+        frame.removeCallbacks(autosave);
+        frame.postDelayed(autosave, Math.max(0, Math.min(200, 1000 - (now - autosaveSince))));
         updateInteraction();
     }
 
     private void queueSave(boolean manual, Consumer<Boolean> completion) {
+        frame.removeCallbacks(autosave);
+        autosaveSince = 0;
         BoardView target = board;
         BoardStore destination = store;
         BoardStore.State state = target.snapshot();
         int generation = ++saveGeneration;
         STORAGE.execute(() -> {
+            if (!manual && completion == null && generation != saveGeneration) return;
             boolean saved = destination.write(state);
             runOnUiThread(() -> {
                 if (isDestroyed() || isFinishing() || board != target) return;
@@ -1922,9 +1938,7 @@ public final class MainActivity extends Activity {
         }
         if (board != null) {
             board.cancelGesture();
-            if (saveFailed && savingOverlay == null) {
-                queueSave(false, null);
-            }
+            if (dirtyBoard && savingOverlay == null) queueSave(false, null);
         }
         super.onPause();
     }
@@ -3177,13 +3191,18 @@ public final class MainActivity extends Activity {
     }
 
     private void addSelectedDiagrams(boolean nativeElements) {
+        if (diagramConversion != null) return;
+        if (nativeElements) {
+            diagramConversion = new DiagramConversion();
+            diagramConversion.start();
+            return;
+        }
         MarkdownWebView view = reader;
         View controls = diagramSelectionHeader;
         BoardItem document = openedDocument;
-        view.selectedDiagrams(nativeElements, value -> {
+        view.selectedDiagrams(false, value -> {
             if (reader != view || diagramSelectionHeader != controls || openedDocument != document) return;
             List<BoardItem> cards = new ArrayList<>();
-            List<BoardClipboard> diagrams = new ArrayList<>();
             try {
                 if (value == null) throw new JSONException("No selection available");
                 JSONArray selected = new JSONArray(value);
@@ -3199,37 +3218,170 @@ public final class MainActivity extends Activity {
                     if (number <= previousNumber || bytes > MAX_MARKDOWN_BYTES) {
                         throw new JSONException("Invalid diagram selection");
                     }
-                    if (nativeElements) {
-                        boolean inkboardExport = InkboardMermaid.snapshotLines(source).find();
-                        BoardClipboard restored = inkboardExport ? InkboardMermaid.decode(source)
-                                : MermaidNativeImport.flowchart(diagram.optJSONObject("flowchart"));
-                        if (restored == null) {
-                            int message = inkboardExport ? R.string.native_diagram_unavailable
-                                    : R.string.native_diagram_features_unavailable;
-                            Toast.makeText(this, getString(message, number),
-                                    Toast.LENGTH_LONG).show();
-                            return;
-                        }
-                        diagrams.add(restored);
-                    } else {
-                        String title = getString(R.string.extracted_diagram_name, baseName, number) + ".mmd";
-                        cards.add(BoardItem.markdown(0, 0, title, source));
-                    }
+                    String title = getString(R.string.extracted_diagram_name, baseName, number) + ".mmd";
+                    cards.add(BoardItem.markdown(0, 0, title, source));
                     previousNumber = number;
                 }
             } catch (JSONException | IllegalArgumentException invalid) {
                 Toast.makeText(this, R.string.add_diagrams_failed, Toast.LENGTH_LONG).show();
                 return;
             }
-            if (cards.isEmpty() && diagrams.isEmpty()) {
+            if (cards.isEmpty()) {
                 Toast.makeText(this, R.string.select_diagrams_first, Toast.LENGTH_SHORT).show();
                 return;
             }
             closeDocument();
             chooseTool(BoardView.Tool.SELECT);
-            if (nativeElements) board.addNativeDiagrams(document, diagrams);
-            else board.addDiagramCards(document, cards);
+            board.addDiagramCards(document, cards);
         });
+    }
+
+    private final class DiagramConversion {
+        // Keep escaped chunks well below the WebView's IPC transaction size.
+        private static final int CHUNK_LENGTH = 32 * 1024;
+        private final MarkdownWebView view = reader;
+        private final BoardView target = board;
+        private final BoardItem document = openedDocument;
+        private final List<BoardClipboard> diagrams = new ArrayList<>();
+        private AlertDialog dialog;
+        private TextView message;
+        private int count;
+        private int previousNumber;
+        private long bytes;
+        private java.util.concurrent.Future<?> work;
+
+        void start() {
+            LinearLayout status = row(12);
+            status.setPadding(dp(24), dp(12), dp(24), dp(8));
+            ProgressBar indicator = new ProgressBar(MainActivity.this);
+            indicator.setIndeterminateTintList(ColorStateList.valueOf(DARK));
+            status.addView(indicator, new LinearLayout.LayoutParams(dp(28), dp(28)));
+            message = label(getString(R.string.diagram_converting), 16);
+            status.addView(message, new LinearLayout.LayoutParams(0, -2, 1));
+            dialog = new AlertDialog.Builder(MainActivity.this)
+                    .setView(status)
+                    .setNegativeButton(R.string.cancel, (button, which) -> stop())
+                    .create();
+            dialog.setCanceledOnTouchOutside(false);
+            dialog.setOnCancelListener(cancelled -> stop());
+            dialog.show();
+            frame.postOnAnimation(() -> {
+                if (active()) view.beginDiagramTransfer(this::started);
+            });
+        }
+
+        private boolean active() {
+            return diagramConversion == this && reader == view && board == target && !isDestroyed();
+        }
+
+        private int parseNumber(String value) {
+            try {
+                return Integer.parseInt(value);
+            } catch (NumberFormatException invalid) {
+                return -1;
+            }
+        }
+
+        private void started(String value) {
+            if (!active()) return;
+            count = parseNumber(value);
+            if (count < 1) {
+                fail(count == 0 ? R.string.select_diagrams_first : R.string.add_diagrams_failed);
+                return;
+            }
+            prepare(0);
+        }
+
+        private void prepare(int index) {
+            if (count > 1) message.setText(getString(R.string.diagram_converting_number, index + 1, count));
+            view.prepareDiagramTransfer(index, value -> {
+                if (!active()) return;
+                int length = parseNumber(value);
+                if (length <= 0) fail(R.string.add_diagrams_failed);
+                else read(index, length, new StringBuilder(Math.min(length, CHUNK_LENGTH)));
+            });
+        }
+
+        private void read(int index, int total, StringBuilder data) {
+            int length = Math.min(CHUNK_LENGTH, total - data.length());
+            view.readDiagramTransfer(data.length(), length, chunk -> {
+                if (!active()) return;
+                if (chunk == null || chunk.length() != length) {
+                    fail(R.string.add_diagrams_failed);
+                    return;
+                }
+                data.append(chunk);
+                if (data.length() < total) read(index, total, data);
+                else work = DIAGRAMS.submit(() -> decode(index, data));
+            });
+        }
+
+        private void decode(int index, StringBuilder data) {
+            try {
+                JSONObject diagram = new JSONObject(data.toString());
+                int number = diagram.getInt("number");
+                String source = diagram.getString("source");
+                bytes += source.getBytes(StandardCharsets.UTF_8).length;
+                if (number <= previousNumber || bytes > MAX_MARKDOWN_BYTES) {
+                    throw new JSONException("Invalid diagram selection");
+                }
+                previousNumber = number;
+                boolean inkboardExport = InkboardMermaid.snapshotLines(source).find();
+                BoardClipboard restored = inkboardExport ? InkboardMermaid.decode(source) : null;
+                if (restored == null) restored = MermaidNativeImport.flowchart(diagram.optJSONObject("flowchart"));
+                if (restored == null) restored = MermaidNativeImport.drawing(diagram.optJSONObject("drawing"));
+                if (restored == null) {
+                    int error = inkboardExport ? R.string.native_diagram_unavailable
+                            : R.string.native_diagram_features_unavailable;
+                    runOnUiThread(() -> fail(error, number));
+                    return;
+                }
+                diagrams.add(restored);
+                runOnUiThread(() -> {
+                    if (!active()) return;
+                    if (index + 1 < count) prepare(index + 1);
+                    else place();
+                });
+            } catch (JSONException | IllegalArgumentException invalid) {
+                runOnUiThread(() -> fail(R.string.add_diagrams_failed));
+            }
+        }
+
+        private void place() {
+            message.setText(R.string.diagram_inserting);
+            BoardView.DiagramPlacement placement = target.diagramPlacement(document);
+            work = DIAGRAMS.submit(() -> {
+                try {
+                    placement.prepare(diagrams);
+                } catch (RuntimeException failure) {
+                    android.util.Log.e("Inkboard", "Could not place Mermaid diagrams", failure);
+                    runOnUiThread(() -> fail(R.string.add_diagrams_failed));
+                    return;
+                }
+                runOnUiThread(() -> {
+                    if (!active()) return;
+                    chooseTool(BoardView.Tool.SELECT);
+                    target.addNativeDiagrams(placement);
+                    stop();
+                    closeDocument();
+                    Toast.makeText(MainActivity.this, R.string.diagram_conversion_done, Toast.LENGTH_SHORT).show();
+                });
+            });
+        }
+
+        private void fail(int error, Object... args) {
+            if (!active()) return;
+            stop();
+            Toast.makeText(MainActivity.this, getString(error, args), Toast.LENGTH_LONG).show();
+        }
+
+        void stop() {
+            if (diagramConversion != this) return;
+            diagramConversion = null;
+            if (work != null) work.cancel(true);
+            view.endDiagramTransfer();
+            dialog.dismiss();
+        }
     }
 
     private void addDocumentModeButtons(LinearLayout header, DocumentMode initial, Consumer<DocumentMode> changeMode) {
@@ -3252,11 +3404,14 @@ public final class MainActivity extends Activity {
                 .setTitle(converting ? R.string.selection_to_mermaid : R.string.new_diagram)
                 .setItems(new String[]{getString(R.string.mermaid_file), getString(R.string.markdown_diagram_file)},
                         (dialog, which) -> {
-                            String code = converting ? selection : "flowchart TD\n";
                             String extension = which == 0 ? ".mmd" : ".md";
-                            String source = which == 0 ? code : "```mermaid\n" + code + "```\n";
                             String title = getString(R.string.default_diagram_name) + extension;
-                            openDocumentEditor(new DocumentDraft(null, title, source, position, replacementTargets));
+                            Consumer<String> open = code -> {
+                                String source = which == 0 ? code : "```mermaid\n" + code + "```\n";
+                                openDocumentEditor(new DocumentDraft(null, title, source, position, replacementTargets));
+                            };
+                            if (converting) open.accept(selection);
+                            else MermaidTemplates.choose(this, open);
                         })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
@@ -3520,6 +3675,7 @@ public final class MainActivity extends Activity {
 
     private void closeDocument() {
         if (documentScreen == null) return;
+        if (diagramConversion != null) diagramConversion.stop();
         if (documentSource != null) documentSource.removeCallbacks(refreshEditorPreview);
         if (draft != null) getWindow().setSoftInputMode(previousEditorSoftInputMode);
         frame.removeView(documentScreen);
@@ -3549,6 +3705,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        frame.removeCallbacks(autosave);
         if (sketchDialog != null) sketchDialog.dismiss();
         closeDocument();
         if (thumbnails != null) thumbnails.close();

@@ -1,8 +1,12 @@
 // Uses the same Markdown and Mermaid token-to-line mapping as Mermaid Editor.
+// Mermaid's parser needs Object.groupBy, which older Android WebViews lack.
+import 'core-js/actual/object/group-by';
 import MarkdownIt from 'markdown-it';
 import mermaid from 'mermaid';
+import zenuml from '@mermaid-js/mermaid-zenuml';
 import { buildSyncMap, errorLine } from './sync.js';
 import { readFlowchart, layoutFlowchart } from './native-flowchart.js';
+import { layoutDrawing } from './native-drawing.js';
 
 const sourcePane = document.querySelector('#source');
 const previewPane = document.querySelector('#preview');
@@ -10,6 +14,9 @@ const article = previewPane.querySelector('article');
 const svgNS = 'http://www.w3.org/2000/svg';
 const markdown = new MarkdownIt({ html: false, linkify: true, breaks: false });
 const boardSnapshot = /^%% inkboard-board-v1 [A-Za-z0-9_-]+[ \t]*$/;
+const diagramZoomLevels = [25, 50, 75, 100, 125, 150, 200, 300, 400];
+const fitZoomLevel = diagramZoomLevels.indexOf(100);
+const editorDiagramZoom = new Map();
 let lines = [];
 let blocks = [];
 let mode = 'preview';
@@ -25,10 +32,33 @@ mermaid.initialize({
   startOnLoad: false,
   securityLevel: 'strict',
   theme: 'neutral',
-  htmlLabels: false,
+  htmlLabels: true,
+  maxTextSize: 1024 * 1024,
+  maxEdges: 3000,
   suppressErrorRendering: true,
-  flowchart: { htmlLabels: false },
 });
+const fontAwesomeSolid = () => import('@iconify-json/fa6-solid/icons.json').then(module => module.default);
+const fontAwesomeBrands = () => import('@iconify-json/fa6-brands/icons.json').then(module => module.default);
+async function fontAwesome() {
+  const [solid, brands] = await Promise.all([fontAwesomeSolid(), fontAwesomeBrands()]);
+  const brandIcons = Object.fromEntries(Object.entries(brands.icons).map(([name, icon]) => [
+    name, { width: brands.width, height: brands.height, ...icon },
+  ]));
+  return {
+    ...solid,
+    icons: { ...brandIcons, ...solid.icons },
+    aliases: { ...brands.aliases, ...solid.aliases },
+  };
+}
+mermaid.registerIconPacks([
+  { name: 'logos', loader: () => import('@iconify-json/logos/icons.json').then(module => module.default) },
+  { name: 'mdi', loader: () => import('@iconify-json/mdi/icons.json').then(module => module.default) },
+  { name: 'fa', loader: fontAwesome },
+  { name: 'fas', loader: fontAwesomeSolid },
+  { name: 'far', loader: () => import('@iconify-json/fa6-regular/icons.json').then(module => module.default) },
+  { name: 'fab', loader: fontAwesomeBrands },
+]);
+const externalDiagrams = mermaid.registerExternalDiagrams([zenuml]);
 
 markdown.core.ruler.push('source_lines', ({ tokens }) => {
   for (const token of tokens) {
@@ -170,31 +200,98 @@ function setMode(next) {
   document.body.dataset.mode = next;
   if (next !== 'preview') appendLines();
   if (line >= 0) showLine(line, 'mode');
+  updateDiagramZoom();
 }
 
-async function renderDiagram(block, renderError, thumbnail) {
+function updateDiagramZoom() {
+  for (const { element, zoomButton, naturalWidth } of blocks) {
+    if (zoomButton) zoomButton.hidden = !element.classList.contains('diagram-actual-size')
+      && naturalWidth <= element.clientWidth;
+  }
+}
+
+window.addEventListener('resize', updateDiagramZoom);
+
+function addEditorDiagramZoom(block, zoomLabels) {
+  const { element, svg } = block;
+  const key = element.dataset.diagram;
+  const percentFormat = new Intl.NumberFormat(document.documentElement.lang || undefined, { style: 'percent' });
+  const controls = document.createElement('div');
+  controls.className = 'diagram-zoom diagram-zoom-controls';
+  controls.addEventListener('click', event => event.stopPropagation());
+
+  function button(text, label) {
+    const control = document.createElement('button');
+    control.type = 'button';
+    control.textContent = text;
+    if (label) control.setAttribute('aria-label', label);
+    controls.append(control);
+    return control;
+  }
+
+  const zoomOut = button('−', zoomLabels.out);
+  const percentage = document.createElement('output');
+  controls.append(percentage);
+  const zoomIn = button('+', zoomLabels.in);
+  const fit = button(zoomLabels.fit);
+  let level = editorDiagramZoom.get(key) ?? fitZoomLevel;
+
+  function updateZoom() {
+    const scale = diagramZoomLevels[level] / 100;
+    element.classList.toggle('diagram-editor-zoomed', level !== fitZoomLevel);
+    svg.style.setProperty('--diagram-scale', scale);
+    zoomOut.disabled = level === 0;
+    zoomIn.disabled = level === diagramZoomLevels.length - 1;
+    percentage.value = percentFormat.format(scale);
+  }
+
+  function changeZoom(next) {
+    const nextScroll = element.scrollLeft * diagramZoomLevels[next] / diagramZoomLevels[level];
+    level = next;
+    editorDiagramZoom.set(key, level);
+    updateZoom();
+    element.scrollLeft = level === fitZoomLevel ? 0 : nextScroll;
+  }
+
+  zoomOut.addEventListener('click', () => changeZoom(level - 1));
+  zoomIn.addEventListener('click', () => changeZoom(level + 1));
+  fit.addEventListener('click', () => changeZoom(fitZoomLevel));
+  element.prepend(controls);
+  updateZoom();
+}
+
+function addDiagramZoom(block, zoomLabels) {
+  const width = block.svg.viewBox.baseVal.width || block.svg.width.baseVal.value;
+  if (!(width > 0) || !zoomLabels) return;
+  block.svg.style.setProperty('--diagram-natural-width', width + 'px');
+  if (window.InkboardEditor) {
+    addEditorDiagramZoom(block, zoomLabels);
+    return;
+  }
+  block.naturalWidth = width;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'diagram-zoom';
+  button.textContent = zoomLabels.actualSize;
+  button.addEventListener('click', event => {
+    event.stopPropagation();
+    const expanded = block.element.classList.toggle('diagram-actual-size');
+    button.textContent = expanded ? zoomLabels.fit : zoomLabels.actualSize;
+    if (!expanded) block.element.scrollLeft = 0;
+  });
+  block.zoomButton = button;
+  block.element.prepend(button);
+  button.hidden = width <= block.element.clientWidth;
+}
+
+async function renderDiagram(block, renderError, thumbnail, zoomLabels) {
   const id = 'diagram-' + ++diagramId;
   const code = block.code.split('\n').map(line => boardSnapshot.test(line) ? '' : line).join('\n');
   try {
+    await externalDiagrams;
     const { svg } = await mermaid.render(id, code);
     block.element.innerHTML = svg;
-    block.svg = block.element.querySelector('svg');
-    // Mermaid leaves escaped punctuation as literal entities in SVG edge labels.
-    for (const label of block.svg.querySelectorAll('.edgeLabel text')) {
-      const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        node.data = node.data.replace(/&#(34|35|38|60|62|96);/g, (_, value) => String.fromCharCode(Number(value)));
-      }
-    }
-    if (!thumbnail) {
-      const diagram = await mermaid.mermaidAPI.getDiagramFromText(code).catch(() => null);
-      block.mapping = buildSyncMap(block.svg, code, diagram);
-      try {
-        block.flowchart = readFlowchart(diagram, code);
-      } catch {
-        block.flowchart = null;
-      }
-    }
+    block.svg = block.element.querySelector(':scope > svg');
   } catch (failure) {
     document.getElementById('d' + id)?.remove();
     document.getElementById(id)?.remove();
@@ -207,12 +304,59 @@ async function renderDiagram(block, renderError, thumbnail) {
       summary.textContent += '\n' + code.split('\n')[related];
     }
     block.element.replaceChildren(summary);
+    return;
+  }
+  if (!block.svg) return;
+  // Mermaid can leave escaped punctuation as literal entities in edge labels.
+  for (const label of block.svg.querySelectorAll('.edgeLabel text, .edgeLabel foreignObject')) {
+    const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      node.data = node.data.replace(/&#(34|35|38|60|62|96);/g, (_, value) => String.fromCharCode(Number(value)));
+    }
+  }
+  if (!thumbnail) {
+    addDiagramZoom(block, zoomLabels);
+    const diagram = await mermaid.mermaidAPI.getDiagramFromText(code).catch(() => null);
+    try {
+      block.mapping = buildSyncMap(block.svg, code, diagram);
+    } catch {
+      block.mapping = null;
+    }
+    try {
+      block.flowchart = readFlowchart(diagram, code);
+    } catch {
+      block.flowchart = null;
+    }
   }
 }
 
 function setDiagramSelected(block, selected) {
   block.picker.setAttribute('aria-pressed', String(selected));
   block.element.classList.toggle('diagram-selected', selected);
+}
+
+function diagramChoices() {
+  if (!diagramSelection) return [];
+  return blocks.flatMap((block, index) => block.picker?.getAttribute('aria-pressed') === 'true'
+    ? [{ block, number: index + 1 }] : []);
+}
+
+function describeDiagram({ block, number }, nativeElements) {
+  const result = { number, source: block.source };
+  if (!nativeElements) return result;
+  try {
+    result.flowchart = layoutFlowchart(block.flowchart, block.svg);
+  } catch {
+    result.flowchart = null;
+  }
+  if (!result.flowchart) {
+    try {
+      result.drawing = layoutDrawing(block.svg);
+    } catch {
+      result.drawing = null;
+    }
+  }
+  return result;
 }
 
 window.inkboard = {
@@ -239,19 +383,25 @@ window.inkboard = {
     if (diagramSelection) blocks.forEach(block => setDiagramSelected(block, true));
   },
   selectedDiagrams(nativeElements = false) {
-    if (!diagramSelection) return [];
-    return blocks.flatMap((block, index) => {
-      if (block.picker?.getAttribute('aria-pressed') !== 'true') return [];
-      const selected = { number: index + 1, source: block.source };
-      if (nativeElements && !block.source.split(/\r?\n/).some(line => boardSnapshot.test(line))) {
-        try {
-          selected.flowchart = layoutFlowchart(block.flowchart, block.svg);
-        } catch {
-          selected.flowchart = null;
-        }
-      }
-      return [selected];
-    });
+    return diagramChoices().map(choice => describeDiagram(choice, nativeElements));
+  },
+  beginDiagramTransfer() {
+    if (!diagramSelection) return 0;
+    diagramSelection.transfer = { choices: diagramChoices() };
+    return diagramSelection.transfer.choices.length;
+  },
+  prepareDiagramTransfer(index) {
+    const transfer = diagramSelection?.transfer;
+    const choice = transfer?.choices[index];
+    if (!choice) return -1;
+    transfer.data = JSON.stringify(describeDiagram(choice, true));
+    return transfer.data.length;
+  },
+  readDiagramTransfer(offset, length) {
+    return diagramSelection?.transfer?.data?.slice(offset, offset + length) ?? null;
+  },
+  endDiagramTransfer() {
+    if (diagramSelection) delete diagramSelection.transfer;
   },
   endDiagramSelection() {
     if (!diagramSelection) return;
@@ -270,7 +420,7 @@ window.inkboard = {
       showLine(index, 'source');
     }
   },
-  async open(text, language, renderError, thumbnail, initialMode, rawMermaid, documentRevision, initialLine = -1) {
+  async open(text, language, renderError, thumbnail, initialMode, rawMermaid, documentRevision, initialLine = -1, zoomLabels = null) {
     const current = ++documentId;
     revision = documentRevision;
     this.ready = false;
@@ -299,7 +449,7 @@ window.inkboard = {
     for (const [index, block] of blocks.entries()) {
       block.element ??= article.querySelector(`[data-diagram="${index}"]`);
       if (thumbnail && block.element.offsetTop > previewPane.clientHeight) break;
-      await renderDiagram(block, renderError, thumbnail);
+      await renderDiagram(block, renderError, thumbnail, zoomLabels);
       if (current !== documentId) return;
     }
     if (line >= 0) showLine(line, 'mode');

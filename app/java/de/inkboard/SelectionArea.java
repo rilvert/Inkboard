@@ -30,6 +30,8 @@ final class SelectionArea {
         return new SelectionArea(result);
     }
 
+    void bounds(RectF result) { result.set(bounds); }
+
     boolean overlaps(RectF rect) {
         return bounds.left <= rect.right && bounds.right >= rect.left
                 && bounds.top <= rect.bottom && bounds.bottom >= rect.top;

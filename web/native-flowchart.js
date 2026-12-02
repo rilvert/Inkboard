@@ -57,7 +57,7 @@ export function readFlowchart(diagram, code) {
 function plainLabel({ text, labelType }) {
   if (typeof text !== 'string') return null;
   const label = text.replace(/<br\s*\/?>/gi, '\n').replace(/\r\n?/g, '\n');
-  if (/<[a-z/!]|\$\$|\bfa[bsrl]?:fa-/i.test(label)) return null;
+  if (/<[a-z/!]|\$\$|\bfa[bsrldk]?:fa-/i.test(label)) return null;
   if (labelType === 'markdown' && /[*_~`\[\]<>\\]|^(?:\s*[-+#]|\s*\d+\.)\s/m.test(label)) return null;
   // Mermaid's parser leaves its entity placeholders in the graph data.
   const decoder = document.createElement('textarea');
