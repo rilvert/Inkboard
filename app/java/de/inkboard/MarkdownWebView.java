@@ -2,8 +2,11 @@ package de.inkboard;
 
 import android.content.Context;
 import android.net.Uri;
+import android.text.TextUtils;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
+import android.webkit.ValueCallback;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
@@ -13,16 +16,24 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.Locale;
+import java.util.function.IntConsumer;
 
 final class MarkdownWebView extends WebView {
     private static final String HOST = "appassets.androidplatform.net";
     private boolean loaded;
     private boolean disposed;
     private String document;
+    private boolean mermaid;
     private String mode = "preview";
     private final boolean thumbnail;
+    private int revision;
+    private int sourceLine = -1;
 
     MarkdownWebView(Context context, boolean thumbnail) {
+        this(context, thumbnail, null);
+    }
+
+    MarkdownWebView(Context context, boolean thumbnail, IntConsumer previewSelection) {
         super(context);
         this.thumbnail = thumbnail;
         setBackgroundColor(android.graphics.Color.WHITE);
@@ -30,6 +41,20 @@ final class MarkdownWebView extends WebView {
         getSettings().setAllowFileAccess(false);
         getSettings().setAllowContentAccess(false);
         getSettings().setSupportMultipleWindows(false);
+        if (previewSelection != null) {
+            // This editor WebView only loads the packaged Markdown page. The bridge accepts line numbers.
+            addJavascriptInterface(new Object() {
+                @JavascriptInterface
+                public void selectSourceLine(int renderedRevision, int line) {
+                    post(() -> {
+                        if (!disposed && renderedRevision == revision && line >= 0) {
+                            sourceLine = line;
+                            previewSelection.accept(line);
+                        }
+                    });
+                }
+            }, "InkboardEditor");
+        }
         setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -66,14 +91,53 @@ final class MarkdownWebView extends WebView {
         loadUrl("https://" + HOST + "/markdown/index.html");
     }
 
-    void show(String source) {
+    void show(String source, boolean mermaid) {
+        show(source, mermaid, -1);
+    }
+
+    void show(String source, boolean mermaid, int line) {
+        if (source.equals(document) && mermaid == this.mermaid) return;
         document = source;
+        this.mermaid = mermaid;
+        sourceLine = line;
+        revision++;
         if (loaded) showDocument();
+    }
+
+    boolean shows(CharSequence source) {
+        return TextUtils.equals(document, source);
+    }
+
+    void highlightSourceLine(int line) {
+        sourceLine = line;
+        if (loaded && !disposed) {
+            evaluateJavascript("window.inkboard?.highlightSourceLine(" + revision + "," + line + ")", null);
+        }
     }
 
     void mode(String next) {
         mode = next;
         if (loaded && !disposed) evaluateJavascript("window.inkboard?.mode(" + JSONObject.quote(mode) + ")", null);
+    }
+
+    void beginDiagramSelection(String label, ValueCallback<String> result) {
+        if (!loaded || disposed) {
+            result.onReceiveValue(null);
+            return;
+        }
+        evaluateJavascript("window.inkboard?.beginDiagramSelection(" + JSONObject.quote(label) + ")", result);
+    }
+
+    void selectAllDiagrams() {
+        evaluateJavascript("window.inkboard?.selectAllDiagrams()", null);
+    }
+
+    void selectedDiagrams(boolean nativeElements, ValueCallback<String> result) {
+        evaluateJavascript("window.inkboard?.selectedDiagrams(" + nativeElements + ")", result);
+    }
+
+    void endDiagramSelection() {
+        evaluateJavascript("window.inkboard?.endDiagramSelection()", null);
     }
 
     private void showDocument() {
@@ -82,7 +146,8 @@ final class MarkdownWebView extends WebView {
         String error = getContext().getString(R.string.diagram_error);
         evaluateJavascript("window.inkboard?.open(" + JSONObject.quote(document) + ","
                 + JSONObject.quote(locale.getLanguage()) + "," + JSONObject.quote(error) + ","
-                + thumbnail + "," + JSONObject.quote(mode) + ")", null);
+                + thumbnail + "," + JSONObject.quote(mode) + "," + mermaid + ","
+                + revision + "," + sourceLine + ")", null);
     }
 
     void dispose() {

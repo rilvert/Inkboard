@@ -1,4 +1,5 @@
 .build/
 *.apk
+/.codex-attachments/
 
 web/node_modules/

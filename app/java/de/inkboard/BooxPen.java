@@ -37,6 +37,7 @@ final class BooxPen {
     private StrokeCallbacks callbacks;
     private boolean initialized;
     private float previewWidth;
+    private int previewColor;
 
     BooxPen(BoardView ink, Runnable onUnavailable) {
         this.ink = ink;
@@ -77,6 +78,11 @@ final class BooxPen {
                     helper.setStrokeWidth(width);
                     previewWidth = width;
                 }
+                int color = ink.getPenColor();
+                if (color != previewColor) {
+                    helper.setStrokeColor(color);
+                    previewColor = color;
+                }
             }
         } catch (RuntimeException | LinkageError error) {
             Log.w(TAG, "Could not configure native pen input", error);
@@ -108,7 +114,8 @@ final class BooxPen {
         helper.enableSideBtnErase(true);
         helper.openRawDrawing();
         helper.setStrokeStyle(TouchHelper.STROKE_STYLE_PENCIL);
-        helper.setStrokeColor(ink.getPenColor());
+        previewColor = ink.getPenColor();
+        helper.setStrokeColor(previewColor);
         previewWidth = ink.getPenWidthPx();
         helper.setStrokeWidth(previewWidth);
         helper.setRawDrawingEnabled(true);
@@ -197,6 +204,7 @@ final class BooxPen {
                     // Android already supplies this eraser gesture, so ignore its raw copy.
                     androidEraser = true;
                     strokeInProgress = false;
+                    ink.setNativeStrokeActive(false);
                     points.clear();
                     clearAndroidEvents();
                     return;
@@ -261,6 +269,7 @@ final class BooxPen {
             }
             rawErasing |= erasing || eraserTip;
             strokeInProgress = true;
+            ink.setNativeStrokeActive(true);
             append(point);
         }
 
@@ -284,6 +293,7 @@ final class BooxPen {
                 return;
             }
             strokeInProgress = false;
+            ink.setNativeStrokeActive(false);
             append(point);
             Rect dirty = ink.commitBooxStroke(points, erasing || rawErasing);
             points.clear();

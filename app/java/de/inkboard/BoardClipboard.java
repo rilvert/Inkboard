@@ -32,7 +32,14 @@ final class BoardClipboard {
         return new PointF(bounds.centerX(), bounds.centerY());
     }
 
+    float width() { return bounds.width(); }
+    float height() { return bounds.height(); }
+
     List<BoardItem> pasteAt(PointF position) {
+        return pasteAt(position, false);
+    }
+
+    List<BoardItem> pasteAt(PointF position, boolean preserveLocks) {
         float dx = position.x - bounds.centerX();
         float dy = position.y - bounds.centerY();
         Map<String, String> ids = new HashMap<>();
@@ -48,7 +55,7 @@ final class BoardClipboard {
             String group = groupSizes.getOrDefault(item.group, 0) < 2 ? "" : groups.computeIfAbsent(
                     item.group, ignored -> UUID.randomUUID().toString());
             pasted.add(item.pasted(ids.get(item.id), group, ids.getOrDefault(item.from, ""),
-                    ids.getOrDefault(item.to, ""), dx, dy));
+                    ids.getOrDefault(item.to, ""), dx, dy).withLock(preserveLocks && item.locked));
         }
         return pasted;
     }

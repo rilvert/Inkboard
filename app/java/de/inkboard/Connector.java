@@ -13,15 +13,21 @@ import java.util.List;
 final class Connector {
     enum Route { STRAIGHT, ELBOW, CURVED }
     enum Port { AUTO, TOP, RIGHT, BOTTOM, LEFT }
-    enum Head { NONE, ARROW, FILLED }
+    enum Head { NONE, ARROW, FILLED, CIRCLE, CROSS }
 
     static final class Label {
         final String text;
         final float position;
+        final String[] lines;
+        final int longestLine;
 
         Label(String text, float position) {
             this.text = text;
             this.position = Math.max(0, Math.min(1, position));
+            lines = text.split("\\r\\n|\\r|\\n", -1);
+            int length = 0;
+            for (String line : lines) length = Math.max(length, line.length());
+            longestLine = length;
         }
     }
 

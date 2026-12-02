@@ -3,8 +3,10 @@ package de.inkboard;
 import android.graphics.PointF;
 import android.graphics.RectF;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Function;
 
 final class SelectionArea {
     private final List<PointF> points;
@@ -20,6 +22,12 @@ final class SelectionArea {
         PointF first = points.get(0);
         bounds = new RectF(first.x, first.y, first.x, first.y);
         for (PointF point : points) bounds.union(point.x, point.y);
+    }
+
+    SelectionArea transformed(Function<PointF, PointF> transform) {
+        List<PointF> result = new ArrayList<>(points.size());
+        for (PointF point : points) result.add(transform.apply(point));
+        return new SelectionArea(result);
     }
 
     boolean overlaps(RectF rect) {
@@ -45,6 +53,10 @@ final class SelectionArea {
         for (PointF point : points) {
             if (point.x >= left && point.x <= right && point.y >= top && point.y <= bottom) return true;
         }
+        return intersectsRectOutline(left, top, right, bottom);
+    }
+
+    boolean intersectsRectOutline(float left, float top, float right, float bottom) {
         return intersectsSegment(left, top, right, top) || intersectsSegment(right, top, right, bottom)
                 || intersectsSegment(right, bottom, left, bottom) || intersectsSegment(left, bottom, left, top);
     }

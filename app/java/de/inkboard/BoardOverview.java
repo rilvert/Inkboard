@@ -86,11 +86,18 @@ final class BoardOverview {
                             offsetX + route.x(i) * scale, offsetY + route.y(i) * scale, paint);
                 }
             } else {
-                geometry.bounds(itemBounds);
+                boolean frame = geometry.kind == BoardItem.Kind.FRAME;
+                if (frame) geometry.alignmentBounds(itemBounds);
+                else geometry.bounds(itemBounds);
                 map(itemBounds);
                 mapped.inset(-Math.max(0, (2 * density - mapped.width()) / 2),
                         -Math.max(0, (2 * density - mapped.height()) / 2));
+                if (frame) {
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(Math.max(1, density));
+                }
                 canvas.drawRect(mapped, paint);
+                if (frame) paint.setStyle(Paint.Style.FILL);
             }
         }
         map(viewport);

@@ -2,19 +2,24 @@
 import MarkdownIt from 'markdown-it';
 import mermaid from 'mermaid';
 import { buildSyncMap, errorLine } from './sync.js';
+import { readFlowchart, layoutFlowchart } from './native-flowchart.js';
 
 const sourcePane = document.querySelector('#source');
 const previewPane = document.querySelector('#preview');
 const article = previewPane.querySelector('article');
 const svgNS = 'http://www.w3.org/2000/svg';
 const markdown = new MarkdownIt({ html: false, linkify: true, breaks: false });
+const boardSnapshot = /^%% inkboard-board-v1 [A-Za-z0-9_-]+[ \t]*$/;
 let lines = [];
 let blocks = [];
 let mode = 'preview';
 let line = -1;
 let diagramId = 0;
+let documentId = 0;
+let revision;
 let selectedSource;
 let selectedPreview;
+let diagramSelection;
 
 mermaid.initialize({
   startOnLoad: false,
@@ -41,7 +46,7 @@ markdown.renderer.rules.fence = (tokens, index, options, env, render) => {
   const [start, end] = token.map;
   if (info === 'mermaid' || info === 'mmd') {
     const number = env.blocks.length;
-    env.blocks.push({ code: token.content.replace(/\n$/, ''), start: start + 1, end });
+    env.blocks.push({ source: token.content, code: token.content.replace(/\n$/, ''), start: start + 1, end });
     return `<div class="diagram" data-diagram="${number}" data-line="${start}" data-end="${end}"></div>`;
   }
   return renderFence(tokens, index, options, env, render)
@@ -55,6 +60,7 @@ function appendLines() {
     const row = document.createElement('button');
     row.type = 'button';
     row.dataset.line = index;
+    row.hidden = boardSnapshot.test(text);
     const number = document.createElement('span');
     number.className = 'line-number';
     number.textContent = index + 1;
@@ -133,16 +139,29 @@ sourcePane.addEventListener('click', event => {
 article.addEventListener('click', event => {
   event.preventDefault();
   const diagram = event.target.closest('[data-diagram]');
+  if (diagramSelection) {
+    if (diagram) {
+      const block = blocks[Number(diagram.dataset.diagram)];
+      if (block?.picker) setDiagramSelected(block, block.picker.getAttribute('aria-pressed') !== 'true');
+    }
+    return;
+  }
   if (diagram) {
     const block = blocks[Number(diagram.dataset.diagram)];
-    const entry = block.mapping?.hit(event.target, block.svg);
+    const entry = block?.mapping?.hit(event.target, block.svg);
     if (entry) {
-      showLine(block.start + entry.line, 'preview', entry);
+      const index = block.start + entry.line;
+      showLine(index, 'preview', entry);
+      window.InkboardEditor?.selectSourceLine(revision, index);
       return;
     }
   }
   const element = event.target.closest('[data-line]');
-  if (element) showLine(Number(element.dataset.line), 'preview');
+  if (element) {
+    const index = Number(element.dataset.line);
+    showLine(index, 'preview');
+    window.InkboardEditor?.selectSourceLine(revision, index);
+  }
 });
 
 function setMode(next) {
@@ -155,48 +174,133 @@ function setMode(next) {
 
 async function renderDiagram(block, renderError, thumbnail) {
   const id = 'diagram-' + ++diagramId;
+  const code = block.code.split('\n').map(line => boardSnapshot.test(line) ? '' : line).join('\n');
   try {
-    const { svg } = await mermaid.render(id, block.code);
+    const { svg } = await mermaid.render(id, code);
     block.element.innerHTML = svg;
     block.svg = block.element.querySelector('svg');
+    // Mermaid leaves escaped punctuation as literal entities in SVG edge labels.
+    for (const label of block.svg.querySelectorAll('.edgeLabel text')) {
+      const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        node.data = node.data.replace(/&#(34|35|38|60|62|96);/g, (_, value) => String.fromCharCode(Number(value)));
+      }
+    }
     if (!thumbnail) {
-      const diagram = await mermaid.mermaidAPI.getDiagramFromText(block.code).catch(() => null);
-      block.mapping = buildSyncMap(block.svg, block.code, diagram);
+      const diagram = await mermaid.mermaidAPI.getDiagramFromText(code).catch(() => null);
+      block.mapping = buildSyncMap(block.svg, code, diagram);
+      try {
+        block.flowchart = readFlowchart(diagram, code);
+      } catch {
+        block.flowchart = null;
+      }
     }
   } catch (failure) {
     document.getElementById('d' + id)?.remove();
     document.getElementById(id)?.remove();
     const summary = document.createElement('pre');
     summary.textContent = renderError;
-    const related = errorLine(block.code, failure);
+    const related = errorLine(code, failure);
     if (related >= 0) {
       summary.dataset.line = block.start + related;
       summary.dataset.end = block.start + related + 1;
-      summary.textContent += '\n' + block.code.split('\n')[related];
+      summary.textContent += '\n' + code.split('\n')[related];
     }
     block.element.replaceChildren(summary);
   }
 }
 
+function setDiagramSelected(block, selected) {
+  block.picker.setAttribute('aria-pressed', String(selected));
+  block.element.classList.toggle('diagram-selected', selected);
+}
+
 window.inkboard = {
   ready: false,
   mode: setMode,
-  async open(text, language, renderError, thumbnail, initialMode) {
+  beginDiagramSelection(label) {
+    if (!this.ready) return -1;
+    if (!blocks.length || diagramSelection) return 0;
+    diagramSelection = { previousMode: mode };
+    document.body.dataset.diagramSelection = 'true';
+    setMode('preview');
+    blocks.forEach((block, index) => {
+      const picker = document.createElement('button');
+      picker.type = 'button';
+      picker.className = 'diagram-picker';
+      picker.textContent = label + ' ' + (index + 1);
+      block.picker = picker;
+      setDiagramSelected(block, false);
+      block.element.prepend(picker);
+    });
+    return blocks.length;
+  },
+  selectAllDiagrams() {
+    if (diagramSelection) blocks.forEach(block => setDiagramSelected(block, true));
+  },
+  selectedDiagrams(nativeElements = false) {
+    if (!diagramSelection) return [];
+    return blocks.flatMap((block, index) => {
+      if (block.picker?.getAttribute('aria-pressed') !== 'true') return [];
+      const selected = { number: index + 1, source: block.source };
+      if (nativeElements && !block.source.split(/\r?\n/).some(line => boardSnapshot.test(line))) {
+        try {
+          selected.flowchart = layoutFlowchart(block.flowchart, block.svg);
+        } catch {
+          selected.flowchart = null;
+        }
+      }
+      return [selected];
+    });
+  },
+  endDiagramSelection() {
+    if (!diagramSelection) return;
+    for (const block of blocks) {
+      setDiagramSelected(block, false);
+      block.picker.remove();
+      block.picker = null;
+    }
+    const { previousMode } = diagramSelection;
+    diagramSelection = null;
+    delete document.body.dataset.diagramSelection;
+    setMode(previousMode);
+  },
+  highlightSourceLine(documentRevision, index) {
+    if (documentRevision === revision && Number.isInteger(index) && index >= 0 && index < lines.length) {
+      showLine(index, 'source');
+    }
+  },
+  async open(text, language, renderError, thumbnail, initialMode, rawMermaid, documentRevision, initialLine = -1) {
+    const current = ++documentId;
+    revision = documentRevision;
     this.ready = false;
+    diagramSelection = null;
+    delete document.body.dataset.diagramSelection;
     document.documentElement.lang = language;
     document.body.classList.toggle('thumbnail', thumbnail);
-    line = -1;
+    line = initialLine;
     selectedSource = selectedPreview = null;
     sourcePane.replaceChildren();
     lines = text.replace(/\r\n?/g, '\n').split('\n');
-    const env = { blocks: [] };
-    article.innerHTML = markdown.render(text, env);
-    blocks = env.blocks;
+    document.body.classList.toggle('raw-mermaid', rawMermaid);
+    if (rawMermaid) {
+      const diagram = document.createElement('div');
+      diagram.className = 'diagram';
+      diagram.dataset.diagram = 0;
+      article.replaceChildren(diagram);
+      blocks = text.trim()
+        ? [{ source: text, code: lines.join('\n'), start: 0, end: lines.length, element: diagram }] : [];
+    } else {
+      const env = { blocks: [] };
+      article.innerHTML = markdown.render(text, env);
+      blocks = env.blocks;
+    }
     setMode(initialMode);
     for (const [index, block] of blocks.entries()) {
-      block.element = article.querySelector(`[data-diagram="${index}"]`);
+      block.element ??= article.querySelector(`[data-diagram="${index}"]`);
       if (thumbnail && block.element.offsetTop > previewPane.clientHeight) break;
       await renderDiagram(block, renderError, thumbnail);
+      if (current !== documentId) return;
     }
     if (line >= 0) showLine(line, 'mode');
     this.ready = true;
